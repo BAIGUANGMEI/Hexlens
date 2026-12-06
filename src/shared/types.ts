@@ -99,6 +99,23 @@ export interface PlayerSearchResult {
   summoner: SummonerProfile
   matches: MatchSummary[]
   fromCache: boolean
+  hasMore: boolean
+  nextOffset: number
+}
+
+export interface MatchPageResult {
+  matches: MatchSummary[]
+  fromCache: boolean
+  hasMore: boolean
+  nextOffset: number
+}
+
+export interface SyncProgressState {
+  active: boolean
+  page: number
+  maxPages: number
+  totalFetched: number
+  newSaved: number
 }
 
 export interface PremadeTag {

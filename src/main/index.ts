@@ -13,6 +13,7 @@ import type {
   LcuConnectionState,
   LiveSessionSnapshot,
   LocalAnalyticsSnapshot,
+  MatchPageResult,
   MatchSummary,
   PlayerSearchResult,
   QueueFilter
@@ -276,10 +277,13 @@ function registerIpcHandlers(): void {
         const cachedSummoner = db.getSummonerByPuuid(recent[0].puuid)
         if (cachedSummoner) {
           lastTrackedPuuid = cachedSummoner.puuid
+          const cached = db.getCachedMatchesForPuuid(cachedSummoner.puuid, 20, 'all', 0)
           return {
             summoner: cachedSummoner,
-            matches: db.getCachedMatchesForPuuid(cachedSummoner.puuid, 20),
-            fromCache: true
+            matches: cached,
+            fromCache: true,
+            hasMore: cached.length >= 20,
+            nextOffset: cached.length
           }
         }
       }
@@ -288,15 +292,25 @@ function registerIpcHandlers(): void {
 
     const summoner = await lcuService.getCurrentSummoner()
     lastTrackedPuuid = summoner.puuid
-    let matches: MatchSummary[] = []
-    let fromCache = false
     try {
-      matches = await lcuService.getMatchHistory(summoner.puuid, 20)
+      const page = await lcuService.getMatchHistoryPage(summoner.puuid, 0, 20)
+      return {
+        summoner,
+        matches: page.matches,
+        fromCache: false,
+        hasMore: page.hasMore,
+        nextOffset: page.nextOffset
+      }
     } catch {
-      matches = db.getCachedMatchesForPuuid(summoner.puuid, 20)
-      fromCache = true
+      const cached = db.getCachedMatchesForPuuid(summoner.puuid, 20, 'all', 0)
+      return {
+        summoner,
+        matches: cached,
+        fromCache: true,
+        hasMore: cached.length >= 20,
+        nextOffset: cached.length
+      }
     }
-    return { summoner, matches, fromCache }
   })
 
   ipcMain.handle(
@@ -309,27 +323,60 @@ function registerIpcHandlers(): void {
 
       if (connector.getStatus().connected) {
         const summoner = await lcuService.lookupSummoner(cleaned)
-        let matches: MatchSummary[] = []
-        let fromCache = false
         try {
-          matches = await lcuService.getMatchHistory(summoner.puuid, 20)
+          const page = await lcuService.getMatchHistoryPage(summoner.puuid, 0, 20)
+          return {
+            summoner,
+            matches: page.matches,
+            fromCache: false,
+            hasMore: page.hasMore,
+            nextOffset: page.nextOffset
+          }
         } catch {
-          matches = db.getCachedMatchesForPuuid(summoner.puuid, 20)
-          fromCache = true
+          const cached = db.getCachedMatchesForPuuid(summoner.puuid, 20, 'all', 0)
+          return {
+            summoner,
+            matches: cached,
+            fromCache: true,
+            hasMore: cached.length >= 20,
+            nextOffset: cached.length
+          }
         }
-        return { summoner, matches, fromCache }
       }
 
       const offline = db.findSummonerOffline(cleaned)
       if (offline) {
+        const cached = db.getCachedMatchesForPuuid(offline.puuid, 20, 'all', 0)
         return {
           summoner: offline,
-          matches: db.getCachedMatchesForPuuid(offline.puuid, 20),
-          fromCache: true
+          matches: cached,
+          fromCache: true,
+          hasMore: cached.length >= 20,
+          nextOffset: cached.length
         }
       }
 
       throw new Error('未连接到英雄联盟客户端，且本地缓存中无该玩家记录，请先启动并登录游戏。')
+    }
+  )
+
+  ipcMain.handle(
+    'summoner:loadMoreMatches',
+    async (_event, puuid: string, offset: number, pageSize = 20): Promise<MatchPageResult> => {
+      if (connector.getStatus().connected) {
+        try {
+          return await lcuService.getMatchHistoryPage(puuid, offset, pageSize)
+        } catch {
+          // fall through to offline cache
+        }
+      }
+      const cached = db.getCachedMatchesForPuuid(puuid, pageSize, 'all', offset)
+      return {
+        matches: cached,
+        fromCache: true,
+        hasMore: cached.length >= pageSize,
+        nextOffset: offset + cached.length
+      }
     }
   )
 
@@ -389,14 +436,28 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(
     'analytics:syncCurrent',
-    async (_event, queueFilter: QueueFilter = 'all'): Promise<LocalAnalyticsSnapshot> => {
+    async (
+      _event,
+      queueFilter: QueueFilter = 'all',
+      maxMatches = 200
+    ): Promise<{
+      analytics: LocalAnalyticsSnapshot
+      totalFetched: number
+      newSaved: number
+    }> => {
       if (!connector.getStatus().connected) {
         throw new Error('未连接到英雄联盟客户端，无法同步最新战绩')
       }
       const current = await lcuService.getCurrentSummoner()
       lastTrackedPuuid = current.puuid
-      await lcuService.getMatchHistory(current.puuid, 40)
-      return db.getLocalAnalytics(current.puuid, queueFilter)
+      const stats = await lcuService.deepSyncMatches(current.puuid, maxMatches, (progress) => {
+        sendToRenderer('event:sync-progress', progress)
+      })
+      return {
+        analytics: db.getLocalAnalytics(current.puuid, queueFilter),
+        totalFetched: stats.totalFetched,
+        newSaved: stats.newSaved
+      }
     }
   )
 

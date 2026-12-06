@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react'
-import { Clock, Award, AlertCircle } from 'lucide-react'
+import { Clock, Award, AlertCircle, Loader2, ChevronDown } from 'lucide-react'
 import { QUEUE_CATEGORY_LABELS } from '@shared/queues'
 import type {
   PlayerSearchResult,
@@ -18,11 +18,13 @@ interface SearchPageProps {
   queryInput: string
   onQueryInputChange: (val: string) => void
   onExecuteSearch: (query: string) => void
+  onLoadMore: () => void
   result: PlayerSearchResult | null
   recentSearches: RecentSearchItem[]
   metadata: StaticMetadataBundle
   density: UiDensity
   loading: boolean
+  loadingMore: boolean
   error: string | null
 }
 
@@ -32,11 +34,13 @@ export const SearchPage: React.FC<SearchPageProps> = ({
   queryInput,
   onQueryInputChange,
   onExecuteSearch,
+  onLoadMore,
   result,
   recentSearches,
   metadata,
   density,
   loading,
+  loadingMore,
   error
 }) => {
   const [filter, setFilter] = useState<QueueFilter>('all')
@@ -202,6 +206,33 @@ export const SearchPage: React.FC<SearchPageProps> = ({
                   }}
                 />
               ))}
+
+              {result.hasMore ? (
+                <button
+                  type="button"
+                  disabled={loadingMore}
+                  onClick={onLoadMore}
+                  className="w-full py-2.5 rounded-xl bg-white hover:bg-slate-50 border border-slate-200 text-xs font-medium text-slate-600 hover:text-blue-600 flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50"
+                >
+                  {loadingMore ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />
+                      <span>正在加载更早对局...</span>
+                    </>
+                  ) : (
+                    <>
+                      <ChevronDown className="w-3.5 h-3.5" />
+                      <span>
+                        加载更多战绩（+20 场 · 当前已加载 {result.matches.length} 场）
+                      </span>
+                    </>
+                  )}
+                </button>
+              ) : (
+                <div className="py-3 text-center text-[11px] text-slate-400 tabular-nums">
+                  已加载全部可查询战绩（共 {result.matches.length} 场）
+                </div>
+              )}
             </div>
           )}
         </div>

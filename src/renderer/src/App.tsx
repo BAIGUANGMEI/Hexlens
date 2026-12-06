@@ -9,6 +9,7 @@ import type {
   QueueFilter,
   RecentSearchItem,
   StaticMetadataBundle,
+  SyncProgressState,
   UpdateState
 } from '@shared/types'
 import { TitleBar } from './components/TitleBar'
@@ -57,10 +58,12 @@ export const App: React.FC = () => {
 
   const [currentResult, setCurrentResult] = useState<PlayerSearchResult | null>(null)
   const [overviewLoading, setOverviewLoading] = useState(false)
+  const [overviewLoadingMore, setOverviewLoadingMore] = useState(false)
 
   const [searchInput, setSearchInput] = useState('')
   const [searchResult, setSearchResult] = useState<PlayerSearchResult | null>(null)
   const [searchLoading, setSearchLoading] = useState(false)
+  const [searchLoadingMore, setSearchLoadingMore] = useState(false)
   const [searchError, setSearchError] = useState<string | null>(null)
   const [recentSearches, setRecentSearches] = useState<RecentSearchItem[]>([])
 
@@ -70,6 +73,7 @@ export const App: React.FC = () => {
   const [analytics, setAnalytics] = useState<LocalAnalyticsSnapshot | null>(null)
   const [analyticsFilter, setAnalyticsFilter] = useState<QueueFilter>('all')
   const [analyticsSyncing, setAnalyticsSyncing] = useState(false)
+  const [syncProgress, setSyncProgress] = useState<SyncProgressState | null>(null)
 
   const showToast = useCallback((msg: string) => {
     setToast(msg)
@@ -162,17 +166,74 @@ export const App: React.FC = () => {
 
   const handleSyncAnalytics = useCallback(async () => {
     setAnalyticsSyncing(true)
+    setSyncProgress({ active: true, page: 1, maxPages: 10, totalFetched: 0, newSaved: 0 })
     try {
-      const updated = await window.hexlens.analytics.syncCurrent(analyticsFilter)
-      setAnalytics(updated)
+      const res = await window.hexlens.analytics.syncCurrent(analyticsFilter, 200)
+      setAnalytics(res.analytics)
       await refreshOverview()
-      showToast('已同步最新 40 场战绩到本地库')
+      showToast(`深度同步完成：共扫描 ${res.totalFetched} 场，新增入库 ${res.newSaved} 场`)
     } catch (err) {
       showToast(err instanceof Error ? err.message : '同步失败')
     } finally {
       setAnalyticsSyncing(false)
+      setSyncProgress(null)
     }
   }, [analyticsFilter, refreshOverview, showToast])
+
+  const handleLoadMoreOverview = useCallback(async () => {
+    if (!currentResult || overviewLoadingMore || !currentResult.hasMore) return
+    setOverviewLoadingMore(true)
+    try {
+      const page = await window.hexlens.summoner.loadMoreMatches(
+        currentResult.summoner.puuid,
+        currentResult.nextOffset,
+        20
+      )
+      setCurrentResult((prev) => {
+        if (!prev) return prev
+        const seen = new Set(prev.matches.map((m) => m.gameId))
+        const appended = page.matches.filter((m) => !seen.has(m.gameId))
+        return {
+          ...prev,
+          matches: [...prev.matches, ...appended],
+          hasMore: page.hasMore,
+          nextOffset: page.nextOffset
+        }
+      })
+      await refreshAnalytics(currentResult.summoner.puuid)
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '加载更多战绩失败')
+    } finally {
+      setOverviewLoadingMore(false)
+    }
+  }, [currentResult, overviewLoadingMore, refreshAnalytics, showToast])
+
+  const handleLoadMoreSearch = useCallback(async () => {
+    if (!searchResult || searchLoadingMore || !searchResult.hasMore) return
+    setSearchLoadingMore(true)
+    try {
+      const page = await window.hexlens.summoner.loadMoreMatches(
+        searchResult.summoner.puuid,
+        searchResult.nextOffset,
+        20
+      )
+      setSearchResult((prev) => {
+        if (!prev) return prev
+        const seen = new Set(prev.matches.map((m) => m.gameId))
+        const appended = page.matches.filter((m) => !seen.has(m.gameId))
+        return {
+          ...prev,
+          matches: [...prev.matches, ...appended],
+          hasMore: page.hasMore,
+          nextOffset: page.nextOffset
+        }
+      })
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '加载更多战绩失败')
+    } finally {
+      setSearchLoadingMore(false)
+    }
+  }, [searchResult, searchLoadingMore, showToast])
 
   useEffect(() => {
     const init = async (): Promise<void> => {
@@ -224,6 +285,10 @@ export const App: React.FC = () => {
       setUpdateState(state)
     })
 
+    const offSyncProgress = window.hexlens.analytics.onSyncProgress((progress) => {
+      setSyncProgress(progress)
+    })
+
     return () => {
       offStatus()
       offSettings()
@@ -232,6 +297,7 @@ export const App: React.FC = () => {
       offSynced()
       offToast()
       offUpdate()
+      offSyncProgress()
     }
   }, [refreshOverview, refreshLiveSession, refreshRecentSearches, showToast])
 
@@ -273,7 +339,9 @@ export const App: React.FC = () => {
                 metadata={metadata}
                 density={settings.density}
                 loading={overviewLoading}
+                loadingMore={overviewLoadingMore}
                 onRefresh={() => void refreshOverview()}
+                onLoadMore={() => void handleLoadMoreOverview()}
                 onReconnect={() => void handleReconnect()}
                 onInspectPlayer={(riotId) => void executeSearch(riotId)}
                 onOpenAnalytics={() => setActiveTab('analytics')}
@@ -285,11 +353,13 @@ export const App: React.FC = () => {
                 queryInput={searchInput}
                 onQueryInputChange={setSearchInput}
                 onExecuteSearch={(q) => void executeSearch(q)}
+                onLoadMore={() => void handleLoadMoreSearch()}
                 result={searchResult}
                 recentSearches={recentSearches}
                 metadata={metadata}
                 density={settings.density}
                 loading={searchLoading}
+                loadingMore={searchLoadingMore}
                 error={searchError}
               />
             )}
@@ -313,6 +383,7 @@ export const App: React.FC = () => {
                 onSyncCurrent={() => void handleSyncAnalytics()}
                 onInspectPlayer={(riotId) => void executeSearch(riotId)}
                 syncing={analyticsSyncing}
+                syncProgress={syncProgress}
                 metadata={metadata}
               />
             )}

@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react'
-import { RefreshCw, WifiOff, Award } from 'lucide-react'
+import { RefreshCw, WifiOff, Award, Loader2, ChevronDown } from 'lucide-react'
 import { QUEUE_CATEGORY_LABELS } from '@shared/queues'
 import type {
   LcuConnectionState,
@@ -21,7 +21,9 @@ interface OverviewPageProps {
   metadata: StaticMetadataBundle
   density: UiDensity
   loading: boolean
+  loadingMore: boolean
   onRefresh: () => void
+  onLoadMore: () => void
   onReconnect: () => void
   onInspectPlayer: (riotId: string) => void
   onOpenAnalytics: () => void
@@ -36,7 +38,9 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
   metadata,
   density,
   loading,
+  loadingMore,
   onRefresh,
+  onLoadMore,
   onReconnect,
   onInspectPlayer,
   onOpenAnalytics
@@ -291,6 +295,33 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
                   onInspectPlayer={onInspectPlayer}
                 />
               ))}
+
+              {currentResult?.hasMore ? (
+                <button
+                  type="button"
+                  disabled={loadingMore}
+                  onClick={onLoadMore}
+                  className="w-full py-2.5 rounded-xl bg-white hover:bg-slate-50 border border-slate-200 text-xs font-medium text-slate-600 hover:text-blue-600 flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50"
+                >
+                  {loadingMore ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />
+                      <span>正在加载更早对局...</span>
+                    </>
+                  ) : (
+                    <>
+                      <ChevronDown className="w-3.5 h-3.5" />
+                      <span>
+                        加载更多战绩（+20 场 · 当前已加载 {currentResult.matches.length} 场）
+                      </span>
+                    </>
+                  )}
+                </button>
+              ) : (
+                <div className="py-3 text-center text-[11px] text-slate-400 tabular-nums">
+                  已加载全部可查询战绩（共 {currentResult?.matches.length ?? 0} 场）
+                </div>
+              )}
             </div>
           )}
         </section>

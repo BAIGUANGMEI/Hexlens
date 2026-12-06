@@ -5,11 +5,13 @@ import type {
   LcuConnectionState,
   LiveSessionSnapshot,
   LocalAnalyticsSnapshot,
+  MatchPageResult,
   MatchSummary,
   PlayerSearchResult,
   QueueFilter,
   RecentSearchItem,
   StaticMetadataBundle,
+  SyncProgressState,
   UpdateState
 } from '@shared/types'
 
@@ -74,7 +76,13 @@ const hexlensApi = {
     getRecentSearches: (): Promise<RecentSearchItem[]> =>
       ipcRenderer.invoke('summoner:getRecentSearches'),
     suggest: (prefix: string): Promise<RecentSearchItem[]> =>
-      ipcRenderer.invoke('summoner:suggest', prefix)
+      ipcRenderer.invoke('summoner:suggest', prefix),
+    loadMoreMatches: (
+      puuid: string,
+      offset: number,
+      pageSize = 20
+    ): Promise<MatchPageResult> =>
+      ipcRenderer.invoke('summoner:loadMoreMatches', puuid, offset, pageSize)
   },
   match: {
     getDetail: (gameId: number, focusPuuid?: string): Promise<MatchSummary> =>
@@ -94,8 +102,20 @@ const hexlensApi = {
       queueFilter: QueueFilter = 'all'
     ): Promise<ChampionDrilldown> =>
       ipcRenderer.invoke('analytics:championDrilldown', puuid, championId, queueFilter),
-    syncCurrent: (queueFilter: QueueFilter = 'all'): Promise<LocalAnalyticsSnapshot> =>
-      ipcRenderer.invoke('analytics:syncCurrent', queueFilter)
+    syncCurrent: (
+      queueFilter: QueueFilter = 'all',
+      maxMatches = 200
+    ): Promise<{
+      analytics: LocalAnalyticsSnapshot
+      totalFetched: number
+      newSaved: number
+    }> => ipcRenderer.invoke('analytics:syncCurrent', queueFilter, maxMatches),
+    onSyncProgress: (callback: (progress: SyncProgressState) => void): (() => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, progress: SyncProgressState): void =>
+        callback(progress)
+      ipcRenderer.on('event:sync-progress', listener)
+      return () => ipcRenderer.removeListener('event:sync-progress', listener)
+    }
   },
   db: {
     clear: (): Promise<boolean> => ipcRenderer.invoke('db:clear'),

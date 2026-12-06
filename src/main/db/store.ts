@@ -497,6 +497,15 @@ export class LocalDatabase {
     this.schedulePersist()
   }
 
+  public hasMatch(gameId: number): boolean {
+    const db = this.ensureDb()
+    const stmt = db.prepare(`SELECT 1 FROM matches WHERE game_id = ? LIMIT 1`)
+    stmt.bind([gameId])
+    const exists = stmt.step()
+    stmt.free()
+    return exists
+  }
+
   public getMatchById(gameId: number, focusPuuid?: string): MatchSummary | null {
     const db = this.ensureDb()
     const stmt = db.prepare(`SELECT payload_json FROM matches WHERE game_id = ? LIMIT 1`)
@@ -514,7 +523,8 @@ export class LocalDatabase {
   public getCachedMatchesForPuuid(
     puuid: string,
     limit = 20,
-    queueFilter: QueueFilter = 'all'
+    queueFilter: QueueFilter = 'all',
+    offset = 0
   ): MatchSummary[] {
     const db = this.ensureDb()
     const sql =
@@ -524,16 +534,18 @@ export class LocalDatabase {
            JOIN matches m ON m.game_id = mp.game_id
            WHERE mp.puuid = ?
            ORDER BY mp.game_creation DESC
-           LIMIT ?`
+           LIMIT ? OFFSET ?`
         : `SELECT m.payload_json
            FROM match_participants mp
            JOIN matches m ON m.game_id = mp.game_id
            WHERE mp.puuid = ? AND mp.queue_category = ?
            ORDER BY mp.game_creation DESC
-           LIMIT ?`
+           LIMIT ? OFFSET ?`
 
     const stmt = db.prepare(sql)
-    stmt.bind(queueFilter === 'all' ? [puuid, limit] : [puuid, queueFilter, limit])
+    stmt.bind(
+      queueFilter === 'all' ? [puuid, limit, offset] : [puuid, queueFilter, limit, offset]
+    )
     const results: MatchSummary[] = []
     while (stmt.step()) {
       const row = stmt.getAsObject()

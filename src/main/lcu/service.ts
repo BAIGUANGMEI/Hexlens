@@ -3,10 +3,12 @@ import { detectPremadeGroups, enrichMatchParticipants } from '@shared/scoring'
 import type {
   LivePlayerAnalysis,
   LiveSessionSnapshot,
+  MatchPageResult,
   MatchSummary,
   ParticipantRecord,
   RankedTierInfo,
-  SummonerProfile
+  SummonerProfile,
+  SyncProgressState
 } from '@shared/types'
 import type { LcuConnector } from './connector'
 import type { LocalDatabase } from '../db/store'
@@ -344,13 +346,25 @@ export class LcuService {
     }
   }
 
-  public async getMatchHistory(puuid: string, count = 20): Promise<MatchSummary[]> {
-    const endIndex = Math.max(0, count - 1)
+  public async getMatchHistory(puuid: string, count = 20, begIndex = 0): Promise<MatchSummary[]> {
+    const page = await this.getMatchHistoryPage(puuid, begIndex, count)
+    return page.matches
+  }
+
+  public async getMatchHistoryPage(
+    puuid: string,
+    begIndex = 0,
+    pageSize = 20
+  ): Promise<MatchPageResult> {
+    const safeBeg = Math.max(0, begIndex)
+    const safeSize = Math.max(1, Math.min(20, pageSize))
+    const endIndex = safeBeg + safeSize - 1
+
     const res = await this.connector.request<{
       games?: { games?: RawGame[] }
     }>(
       'GET',
-      `/lol-match-history/v1/products/lol/${encodeURIComponent(puuid)}/matches?begIndex=0&endIndex=${endIndex}`
+      `/lol-match-history/v1/products/lol/${encodeURIComponent(puuid)}/matches?begIndex=${safeBeg}&endIndex=${endIndex}`
     )
 
     if (res.status < 200 || res.status >= 300) {
@@ -385,7 +399,100 @@ export class LcuService {
       summaries.push(normalized)
     }
 
-    return summaries
+    const nextOffset = safeBeg + rawGames.length
+    const hasMore = rawGames.length >= safeSize && nextOffset < 200
+
+    return {
+      matches: summaries,
+      fromCache: false,
+      hasMore,
+      nextOffset
+    }
+  }
+
+  public async deepSyncMatches(
+    puuid: string,
+    maxMatches = 200,
+    onProgress?: (progress: SyncProgressState) => void
+  ): Promise<{ totalFetched: number; newSaved: number }> {
+    const pageSize = 20
+    const maxPages = Math.ceil(Math.min(200, Math.max(20, maxMatches)) / pageSize)
+    let totalFetched = 0
+    let newSaved = 0
+
+    for (let page = 1; page <= maxPages; page++) {
+      const begIndex = (page - 1) * pageSize
+      onProgress?.({
+        active: true,
+        page,
+        maxPages,
+        totalFetched,
+        newSaved
+      })
+
+      let rawGames: RawGame[] = []
+      try {
+        const res = await this.connector.request<{ games?: { games?: RawGame[] } }>(
+          'GET',
+          `/lol-match-history/v1/products/lol/${encodeURIComponent(puuid)}/matches?begIndex=${begIndex}&endIndex=${begIndex + pageSize - 1}`
+        )
+        if (res.status < 200 || res.status >= 300) break
+        rawGames = res.data?.games?.games ?? []
+      } catch {
+        break
+      }
+
+      if (rawGames.length === 0) break
+
+      for (const rawGame of rawGames) {
+        const gameId = asNumber(rawGame.gameId)
+        if (!gameId) continue
+        totalFetched += 1
+
+        const alreadyHad = this.db.hasMatch(gameId)
+        const cached = alreadyHad ? this.db.getMatchById(gameId, puuid) : null
+        if (cached && cached.isDetailLoaded) {
+          continue
+        }
+
+        try {
+          const normalized = normalizeRawGame(rawGame, puuid)
+          if (!normalized.isDetailLoaded) {
+            await this.getMatchDetail(gameId, puuid)
+          } else {
+            this.db.saveMatch(normalized)
+          }
+          if (!alreadyHad) newSaved += 1
+        } catch {
+          const normalized = normalizeRawGame(rawGame, puuid)
+          this.db.saveMatch(normalized)
+          if (!alreadyHad) newSaved += 1
+        }
+      }
+
+      onProgress?.({
+        active: true,
+        page,
+        maxPages,
+        totalFetched,
+        newSaved
+      })
+
+      if (rawGames.length < pageSize) break
+
+      // Brief delay between pages to avoid LCU rate limits
+      await new Promise((resolve) => setTimeout(resolve, 240))
+    }
+
+    onProgress?.({
+      active: false,
+      page: maxPages,
+      maxPages,
+      totalFetched,
+      newSaved
+    })
+
+    return { totalFetched, newSaved }
   }
 
   public async getMatchDetail(gameId: number, focusPuuid?: string): Promise<MatchSummary> {

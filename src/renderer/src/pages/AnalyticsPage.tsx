@@ -5,7 +5,8 @@ import type {
   ChampionDrilldown,
   LocalAnalyticsSnapshot,
   QueueFilter,
-  StaticMetadataBundle
+  StaticMetadataBundle,
+  SyncProgressState
 } from '@shared/types'
 import { AugmentBadge } from '../components/AugmentBadge'
 import {
@@ -23,6 +24,7 @@ interface AnalyticsPageProps {
   onSyncCurrent: () => void
   onInspectPlayer: (riotId: string) => void
   syncing: boolean
+  syncProgress: SyncProgressState | null
   metadata: StaticMetadataBundle
 }
 
@@ -37,6 +39,7 @@ export const AnalyticsPage: React.FC<AnalyticsPageProps> = ({
   onSyncCurrent,
   onInspectPlayer,
   syncing,
+  syncProgress,
   metadata
 }) => {
   const [sortKey, setSortKey] = useState<SortKey>('games')
@@ -102,9 +105,34 @@ export const AnalyticsPage: React.FC<AnalyticsPageProps> = ({
             className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-xs font-medium text-white flex items-center gap-1.5 transition-colors disabled:opacity-50"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
-            <span>{syncing ? '同步中...' : '同步最新 40 场'}</span>
+            <span>{syncing ? '深度同步中...' : '深度同步（最多 200 场）'}</span>
           </button>
         </div>
+
+        {syncing && syncProgress && syncProgress.active && (
+          <div className="space-y-1.5 pt-1 tabular-nums">
+            <div className="flex items-center justify-between text-xs">
+              <span className="text-blue-700 font-medium">
+                正在翻页同步第 {syncProgress.page}/{syncProgress.maxPages} 页 · 已拉取{' '}
+                {syncProgress.totalFetched} 场（新增入库 {syncProgress.newSaved} 场）
+              </span>
+              <span className="text-slate-500 font-semibold">
+                {Math.min(100, Math.round((syncProgress.page / Math.max(1, syncProgress.maxPages)) * 100))}%
+              </span>
+            </div>
+            <div className="h-1.5 rounded-full bg-slate-100 overflow-hidden">
+              <div
+                className="h-full rounded-full bg-blue-600 transition-all duration-200"
+                style={{
+                  width: `${Math.min(
+                    100,
+                    Math.round((syncProgress.page / Math.max(1, syncProgress.maxPages)) * 100)
+                  )}%`
+                }}
+              />
+            </div>
+          </div>
+        )}
 
         {analytics && analytics.modeBreakdown.length > 0 && (
           <ModeDistributionBar items={analytics.modeBreakdown} />
