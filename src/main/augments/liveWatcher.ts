@@ -9,7 +9,11 @@ import type { MetadataManager } from '../assets/metadata'
 import type { AugmentAdvisorService } from './advisor'
 import type { OverlayWindowManager } from '../overlay'
 import { detectActiveChampion } from '../lcu/liveClient'
-import { matchChunksToCardBadges, PersistentOcrWatcher } from './screenOcr'
+import {
+  matchChunksToCardBadges,
+  PersistentOcrWatcher,
+  type WorkerFrameEvent
+} from './screenOcr'
 
 export class LiveAugmentOverlayController extends EventEmitter {
   private ocrWatcher = new PersistentOcrWatcher()
@@ -32,8 +36,8 @@ export class LiveAugmentOverlayController extends EventEmitter {
   ) {
     super()
 
-    this.ocrWatcher.on('frame', (frame: { ms: number; chunks: Parameters<typeof matchChunksToCardBadges>[0] }) => {
-      this.handleOcrFrame(frame.ms, frame.chunks)
+    this.ocrWatcher.on('frame', (frame: WorkerFrameEvent) => {
+      this.handleOcrFrame(frame)
     })
 
     this.ocrWatcher.on('stopped', () => {
@@ -184,34 +188,64 @@ export class LiveAugmentOverlayController extends EventEmitter {
     this.emitStatus()
   }
 
-  private handleOcrFrame(
-    ms: number,
-    chunks: Parameters<typeof matchChunksToCardBadges>[0]
-  ): void {
-    this.lastScanMs = ms
+  private handleOcrFrame(frame: WorkerFrameEvent): void {
+    // Game window is minimized, closed, or covered by HexLens / another window:
+    // immediately hide overlay so badges never float over HexLens or other apps.
+    if (frame.inactive) {
+      this.emptyStreak = 0
+      if (this.lastBadgesSignature !== '' || this.detectedCount > 0) {
+        this.lastBadgesSignature = ''
+        this.detectedCount = 0
+        this.overlay.hide()
+        this.emitStatus()
+      }
+      return
+    }
+
+    // Transient pure-black DirectX capture frame: ignore briefly instead of flickering badges
+    if (frame.blackFrame) {
+      if (frame.gameRect) {
+        this.overlay.syncBounds(frame.gameRect)
+      }
+      return
+    }
+
+    this.lastScanMs = frame.ms
     if (!this.activeGuide || this.activeGuide.augments.length === 0) return
 
-    const badges = matchChunksToCardBadges(chunks, this.activeGuide.augments)
+    const badges = matchChunksToCardBadges(frame.chunks, this.activeGuide.augments)
 
     if (badges.length >= 2) {
       this.emptyStreak = 0
       this.detectedCount = badges.length
 
+      const rectSig = frame.gameRect
+        ? `${frame.gameRect.x},${frame.gameRect.y},${frame.gameRect.w},${frame.gameRect.h}`
+        : ''
       // Build lightweight signature to avoid redundant IPC paints when cards haven't moved/changed
-      const sig = badges
-        .map((b) => `${b.augmentId}:${Math.round(b.xCenterRatio * 100)}:${Math.round(b.yRatio * 100)}:${b.isBest ? 1 : 0}`)
-        .join('|')
+      const sig =
+        rectSig +
+        '#' +
+        badges
+          .map(
+            (b) =>
+              `${b.augmentId}:${Math.round(b.xCenterRatio * 100)}:${Math.round(b.yRatio * 100)}:${b.isBest ? 1 : 0}`
+          )
+          .join('|')
 
       if (sig !== this.lastBadgesSignature) {
         this.lastBadgesSignature = sig
-        this.overlay.updateHud({
-          visible: true,
-          championId: this.activeGuide.championId,
-          championName: this.activeGuide.championName,
-          mode: this.activeMode,
-          badges,
-          updatedAt: Date.now()
-        })
+        this.overlay.updateHud(
+          {
+            visible: true,
+            championId: this.activeGuide.championId,
+            championName: this.activeGuide.championName,
+            mode: this.activeMode,
+            badges,
+            updatedAt: Date.now()
+          },
+          frame.gameRect
+        )
         this.emitStatus()
       }
       return

@@ -14,28 +14,271 @@ export interface OcrChunk {
   hRatio: number
 }
 
-interface WorkerFrameEvent {
+export interface GameScreenRect {
+  x: number
+  y: number
+  w: number
+  h: number
+}
+
+export interface WorkerFrameEvent {
   ms: number
   chunks: OcrChunk[]
+  gameRect?: GameScreenRect
+  inactive?: boolean
+  blackFrame?: boolean
 }
 
 const WATCHER_POWERSHELL_SCRIPT = `
 param(
   [int]$ParentPid = 0,
-  [string]$ForceFile = ''
+  [string]$ForceFile = '',
+  [string]$OverlayStateFile = ''
 )
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
 Add-Type -TypeDefinition @"
 using System;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
-public class HexDpiNative {
+using System.Text;
+
+public class HexWin32 {
+  [StructLayout(LayoutKind.Sequential)]
+  public struct RECT {
+    public int Left;
+    public int Top;
+    public int Right;
+    public int Bottom;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  public struct POINT {
+    public int X;
+    public int Y;
+  }
+
+  public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
-  [DllImport("user32.dll")] public static extern int GetSystemMetrics(int nIndex);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
+  [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr hWnd, out RECT lpRect);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+  [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr hWnd, ref POINT lpPoint);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+  [DllImport("user32.dll")] public static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
+  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+  [DllImport("user32.dll")] public static extern bool GetLayeredWindowAttributes(IntPtr hwnd, out uint crKey, out byte bAlpha, out uint dwFlags);
+  [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
+  [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+
+  public const int GWL_EXSTYLE = -20;
+  public const int WS_EX_TOPMOST = 0x00000008;
+  public const int WS_EX_TRANSPARENT = 0x00000020;
+  public const int WS_EX_TOOLWINDOW = 0x00000080;
+  public const int WS_EX_LAYERED = 0x00080000;
+  public const int WS_EX_NOACTIVATE = 0x08000000;
+  public const uint LWA_ALPHA = 0x00000002;
+  public const int DWMWA_CLOAKED = 14;
+
+  public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+  public static readonly IntPtr HWND_NOTOPMOST = new IntPtr(-2);
+  public const uint SWP_NOSIZE = 0x0001;
+  public const uint SWP_NOMOVE = 0x0002;
+  public const uint SWP_NOREDRAW = 0x0008;
+  public const uint SWP_NOACTIVATE = 0x0010;
+  public const uint SWP_SHOWWINDOW = 0x0040;
+
+  public static IntPtr FindLeagueWindow() {
+    IntPtr h = FindWindow("RiotWindowClass", null);
+    if (IsValidGameWindow(h)) return h;
+
+    try {
+      Process[] procs = Process.GetProcessesByName("League of Legends");
+      foreach (Process p in procs) {
+        try {
+          if (IsValidGameWindow(p.MainWindowHandle)) return p.MainWindowHandle;
+        } catch {}
+        finally { p.Dispose(); }
+      }
+    } catch {}
+    return IntPtr.Zero;
+  }
+
+  private static bool IsValidGameWindow(IntPtr h) {
+    if (h == IntPtr.Zero || !IsWindow(h) || !IsWindowVisible(h) || IsIconic(h)) return false;
+    RECT rc;
+    if (!GetClientRect(h, out rc)) return false;
+    return (rc.Right - rc.Left) >= 640 && (rc.Bottom - rc.Top) >= 400;
+  }
+
+  public static int[] GetClientScreenRect(IntPtr h) {
+    RECT rc;
+    if (!GetClientRect(h, out rc)) return null;
+    int w = rc.Right - rc.Left;
+    int hgt = rc.Bottom - rc.Top;
+    if (w < 640 || hgt < 400) return null;
+    POINT pt = new POINT { X = 0, Y = 0 };
+    if (!ClientToScreen(h, ref pt)) return null;
+    return new int[] { pt.X, pt.Y, w, hgt };
+  }
+
+  private static bool PointInRect(int px, int py, RECT r) {
+    return px >= r.Left && px <= r.Right && py >= r.Top && py <= r.Bottom;
+  }
+
+  private static bool RectsIntersect(RECT a, RECT b) {
+    return a.Left < b.Right && a.Right > b.Left && a.Top < b.Bottom && a.Bottom > b.Top;
+  }
+
+  private static bool IsWindowAbove(IntPtr target, IntPtr other) {
+    int tIdx = -1, oIdx = -1, idx = 0;
+    EnumWindows((h, lp) => {
+      idx++;
+      if (h == target && tIdx == -1) tIdx = idx;
+      if (h == other && oIdx == -1) oIdx = idx;
+      if (tIdx != -1 && oIdx != -1) return false;
+      return true;
+    }, IntPtr.Zero);
+    return tIdx != -1 && (oIdx == -1 || tIdx < oIdx);
+  }
+
+  public static bool IsGameVisibleAndPinOverlay(
+    IntPtr lolHwnd,
+    IntPtr overlayHwnd,
+    int parentPid,
+    int gx, int gy, int gw, int gh
+  ) {
+    if (!IsValidGameWindow(lolHwnd)) return false;
+
+    int p1x = gx + (int)(gw * 0.25);
+    int p2x = gx + (int)(gw * 0.50);
+    int p3x = gx + (int)(gw * 0.75);
+    int py  = gy + (int)(gh * 0.46);
+
+    bool p1Cov = false, p2Cov = false, p3Cov = false;
+    int lolOrder = -1;
+    int overlayOrder = -1;
+    int idx = 0;
+    StringBuilder clsBuf = new StringBuilder(64);
+
+    EnumWindows((h, lp) => {
+      idx++;
+      if (h == overlayHwnd) {
+        overlayOrder = idx;
+        return true;
+      }
+      if (h == lolHwnd) {
+        lolOrder = idx;
+        return false;
+      }
+      if (!IsWindowVisible(h) || IsIconic(h)) return true;
+
+      int cloaked = 0;
+      if (DwmGetWindowAttribute(h, DWMWA_CLOAKED, out cloaked, 4) == 0 && cloaked != 0) {
+        return true;
+      }
+
+      int ex = GetWindowLong(h, GWL_EXSTYLE);
+      // Skip click-through overlays (Discord, NVIDIA, WeGame, etc.)
+      if ((ex & WS_EX_TRANSPARENT) != 0) return true;
+      if ((ex & WS_EX_LAYERED) != 0) {
+        uint crKey; byte alpha; uint flags;
+        if (GetLayeredWindowAttributes(h, out crKey, out alpha, out flags)) {
+          if ((flags & LWA_ALPHA) != 0 && alpha < 25) return true;
+        }
+      }
+
+      RECT wr;
+      if (!GetWindowRect(h, out wr)) return true;
+      int ww = wr.Right - wr.Left;
+      int wh = wr.Bottom - wr.Top;
+      if (ww < 100 || wh < 80) return true;
+
+      clsBuf.Clear();
+      GetClassName(h, clsBuf, clsBuf.Capacity);
+      string cls = clsBuf.ToString();
+      if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd") {
+        return true;
+      }
+
+      if (PointInRect(p1x, py, wr)) p1Cov = true;
+      if (PointInRect(p2x, py, wr)) p2Cov = true;
+      if (PointInRect(p3x, py, wr)) p3Cov = true;
+      return true;
+    }, IntPtr.Zero);
+
+    int covered = (p1Cov ? 1 : 0) + (p2Cov ? 1 : 0) + (p3Cov ? 1 : 0);
+    if (covered >= 2) return false;
+
+    // Extra strict guard: if HexLens main window is focused and overlaps the LoL card area, never OCR HexLens!
+    IntPtr fg = GetForegroundWindow();
+    if (fg != IntPtr.Zero && fg != lolHwnd && fg != overlayHwnd && parentPid > 0) {
+      uint fgPid = 0;
+      GetWindowThreadProcessId(fg, out fgPid);
+      if (fgPid == (uint)parentPid) {
+        RECT fgRect;
+        if (GetWindowRect(fg, out fgRect)) {
+          RECT cardRect = new RECT {
+            Left = gx + (int)(gw * 0.08),
+            Top = gy + (int)(gh * 0.16),
+            Right = gx + (int)(gw * 0.92),
+            Bottom = gy + (int)(gh * 0.80)
+          };
+          if (RectsIntersect(fgRect, cardRect)) {
+            return false;
+          }
+        }
+      }
+    }
+
+    // Pin our own transparent overlay above League of Legends whenever LoL jumps on top of it
+    if (overlayHwnd != IntPtr.Zero && IsWindow(overlayHwnd) && IsWindowVisible(overlayHwnd)) {
+      int ex = GetWindowLong(overlayHwnd, GWL_EXSTYLE);
+      int desired = ex | WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+      if (desired != ex) {
+        SetWindowLong(overlayHwnd, GWL_EXSTYLE, desired);
+      }
+
+      if (lolOrder != -1 && (overlayOrder == -1 || lolOrder < overlayOrder)) {
+        SetWindowPos(
+          overlayHwnd,
+          HWND_TOPMOST,
+          0, 0, 0, 0,
+          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW
+        );
+
+        // If LoL is also WS_EX_TOPMOST and stayed above us, unlink & re-insert at the very top of TOPMOST
+        if (IsWindowAbove(lolHwnd, overlayHwnd)) {
+          SetWindowPos(
+            overlayHwnd,
+            HWND_NOTOPMOST,
+            0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW
+          );
+          SetWindowPos(
+            overlayHwnd,
+            HWND_TOPMOST,
+            0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW
+          );
+        }
+      }
+    }
+
+    return true;
+  }
 }
 "@
-[void][HexDpiNative]::SetProcessDPIAware()
+[void][HexWin32]::SetProcessDPIAware()
 
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
@@ -68,36 +311,90 @@ if ($null -eq $engine) {
   exit 1
 }
 
-$screenW = [Math]::Max(800, [HexDpiNative]::GetSystemMetrics(0))
-$screenH = [Math]::Max(600, [HexDpiNative]::GetSystemMetrics(1))
+$bmp = $null
+$gfx = $null
+$curCropW = 0
+$curCropH = 0
+$sizeObj = $null
 
-# Wide central band covering 3-card and 4-card (城邦) Hextech Augment layouts
-$cropX = [int]($screenW * 0.04)
-$cropY = [int]($screenH * 0.14)
-$cropW = [int]($screenW * 0.92)
-$cropH = [int]($screenH * 0.68)
-$gapThreshold = [double]([Math]::Max(24, $screenW * 0.024))
+function Ensure-CaptureBuffers([int]$w, [int]$h) {
+  if ($script:bmp -ne $null -and $script:curCropW -eq $w -and $script:curCropH -eq $h) {
+    return
+  }
+  if ($script:gfx -ne $null) { $script:gfx.Dispose(); $script:gfx = $null }
+  if ($script:bmp -ne $null) { $script:bmp.Dispose(); $script:bmp = $null }
+  $script:curCropW = $w
+  $script:curCropH = $h
+  $script:bmp = New-Object System.Drawing.Bitmap($w, $h, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
+  $script:gfx = [System.Drawing.Graphics]::FromImage($script:bmp)
+  $script:sizeObj = New-Object System.Drawing.Size($w, $h)
+}
 
-$bmp = New-Object System.Drawing.Bitmap($cropW, $cropH, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
-$gfx = [System.Drawing.Graphics]::FromImage($bmp)
-$sizeObj = New-Object System.Drawing.Size($cropW, $cropH)
+function Read-OverlayHwnd() {
+  if (-not $OverlayStateFile) { return [IntPtr]::Zero }
+  try {
+    if (Test-Path -LiteralPath $OverlayStateFile) {
+      $raw = (Get-Content -LiteralPath $OverlayStateFile -Raw -ErrorAction SilentlyContinue)
+      if ($raw) {
+        $trimmed = $raw.Trim()
+        [long]$val = 0
+        if ([long]::TryParse($trimmed, [ref]$val) -and $val -ne 0) {
+          return [IntPtr]::new($val)
+        }
+      }
+    }
+  } catch {}
+  return [IntPtr]::Zero
+}
 
-function Get-Fingerprint($bitmap) {
+function Get-FingerprintAndBlack($bitmap, [int]$w, [int]$h) {
   $sb = New-Object System.Text.StringBuilder(192)
+  $maxCh = 0
   for ($gy = 1; $gy -le 6; $gy++) {
-    $py = [int]($cropH * $gy / 7.0)
+    $py = [int]($h * $gy / 7.0)
     for ($gx = 1; $gx -le 10; $gx++) {
-      $px = [int]($cropW * $gx / 11.0)
+      $px = [int]($w * $gx / 11.0)
       $c = $bitmap.GetPixel($px, $py)
+      if ($c.R -gt $maxCh) { $maxCh = $c.R }
+      if ($c.G -gt $maxCh) { $maxCh = $c.G }
+      if ($c.B -gt $maxCh) { $maxCh = $c.B }
       [void]$sb.Append([char](48 + ($c.R -shr 5)))
       [void]$sb.Append([char](48 + ($c.G -shr 5)))
       [void]$sb.Append([char](48 + ($c.B -shr 5)))
     }
   }
-  return $sb.ToString()
+  return @{ fp = $sb.ToString(); isBlack = ($maxCh -le 6) }
 }
 
-function Run-OcrFrame($bitmap) {
+function Try-PrintWindowCrop([IntPtr]$lolHwnd, [int]$gw, [int]$gh, [int]$relX, [int]$relY, [int]$cw, [int]$ch, $destGfx) {
+  $fullBmp = $null
+  $fullGfx = $null
+  try {
+    $fullBmp = New-Object System.Drawing.Bitmap($gw, $gh, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
+    $fullGfx = [System.Drawing.Graphics]::FromImage($fullBmp)
+    $hdc = $fullGfx.GetHdc()
+    try {
+      $ok = [HexWin32]::PrintWindow($lolHwnd, $hdc, 2)
+      if (-not $ok) {
+        $ok = [HexWin32]::PrintWindow($lolHwnd, $hdc, 0)
+      }
+    } finally {
+      $fullGfx.ReleaseHdc($hdc)
+    }
+    if (-not $ok) { return $false }
+    $srcRect = New-Object System.Drawing.Rectangle($relX, $relY, $cw, $ch)
+    $dstRect = New-Object System.Drawing.Rectangle(0, 0, $cw, $ch)
+    $destGfx.DrawImage($fullBmp, $dstRect, $srcRect, [System.Drawing.GraphicsUnit]::Pixel)
+    return $true
+  } catch {
+    return $false
+  } finally {
+    if ($fullGfx -ne $null) { $fullGfx.Dispose() }
+    if ($fullBmp -ne $null) { $fullBmp.Dispose() }
+  }
+}
+
+function Run-OcrFrame($bitmap, [int]$gx, [int]$gy, [int]$gw, [int]$gh, [int]$relX, [int]$relY) {
   $sw = [System.Diagnostics.Stopwatch]::StartNew()
   $ms = New-Object System.IO.MemoryStream
   $bitmap.Save($ms, [System.Drawing.Imaging.ImageFormat]::Bmp)
@@ -110,6 +407,7 @@ function Run-OcrFrame($bitmap) {
   $ms.Dispose()
   $sw.Stop()
 
+  $gapThreshold = [double]([Math]::Max(24, $gw * 0.024))
   $chunks = @()
   foreach ($line in $res.Lines) {
     $words = @($line.Words)
@@ -131,10 +429,10 @@ function Run-OcrFrame($bitmap) {
       if ($gap -gt $gapThreshold) {
         $chunks += [PSCustomObject]@{
           text = $curText
-          xCenterRatio = [Math]::Round(($cropX + ($curX1 + $curX2) / 2.0) / $screenW, 4)
-          yRatio = [Math]::Round(($cropY + $curY1) / $screenH, 4)
-          wRatio = [Math]::Round(($curX2 - $curX1) / $screenW, 4)
-          hRatio = [Math]::Round(($curY2 - $curY1) / $screenH, 4)
+          xCenterRatio = [Math]::Round(($relX + ($curX1 + $curX2) / 2.0) / $gw, 4)
+          yRatio = [Math]::Round(($relY + $curY1) / $gh, 4)
+          wRatio = [Math]::Round(($curX2 - $curX1) / $gw, 4)
+          hRatio = [Math]::Round(($curY2 - $curY1) / $gh, 4)
         }
         $curText = $w.Text
         $curX1 = $wx1; $curY1 = $wy1; $curX2 = $wx2; $curY2 = $wy2
@@ -148,29 +446,33 @@ function Run-OcrFrame($bitmap) {
 
     $chunks += [PSCustomObject]@{
       text = $curText
-      xCenterRatio = [Math]::Round(($cropX + ($curX1 + $curX2) / 2.0) / $screenW, 4)
-      yRatio = [Math]::Round(($cropY + $curY1) / $screenH, 4)
-      wRatio = [Math]::Round(($curX2 - $curX1) / $screenW, 4)
-      hRatio = [Math]::Round(($curY2 - $curY1) / $screenH, 4)
+      xCenterRatio = [Math]::Round(($relX + ($curX1 + $curX2) / 2.0) / $gw, 4)
+      yRatio = [Math]::Round(($relY + $curY1) / $gh, 4)
+      wRatio = [Math]::Round(($curX2 - $curX1) / $gw, 4)
+      hRatio = [Math]::Round(($curY2 - $curY1) / $gh, 4)
     }
   }
 
   $payload = [PSCustomObject]@{
     ms = $sw.ElapsedMilliseconds
+    gameRect = [PSCustomObject]@{ x = $gx; y = $gy; w = $gw; h = $gh }
     chunks = @($chunks)
   }
-  Write-Output (ConvertTo-Json -InputObject $payload -Depth 4 -Compress)
+  Write-Output (ConvertTo-Json -InputObject $payload -Depth 5 -Compress)
 }
 
 Write-Output '{"ready":true}'
 $lastFp = ''
 $ticksSinceOcr = 0
 $ticksParentCheck = 0
+$tickCounter = 0
+$wasInactive = $false
 
 try {
   while ($true) {
+    $tickCounter++
     $ticksParentCheck++
-    if ($ParentPid -gt 0 -and $ticksParentCheck -ge 15) {
+    if ($ParentPid -gt 0 -and $ticksParentCheck -ge 30) {
       $ticksParentCheck = 0
       if ($null -eq (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue)) {
         break
@@ -184,25 +486,94 @@ try {
     }
 
     try {
-      $gfx.CopyFromScreen($cropX, $cropY, 0, 0, $sizeObj)
-      $fp = Get-Fingerprint $bmp
-      $ticksSinceOcr++
+      $lolHwnd = [HexWin32]::FindLeagueWindow()
+      $rectArr = $null
+      if ($lolHwnd -ne [IntPtr]::Zero) {
+        $rectArr = [HexWin32]::GetClientScreenRect($lolHwnd)
+      }
 
-      # Trigger OCR immediately on any visual change, force scan, or periodic check every ~2s
-      if ($forceScan -or ($fp -ne $lastFp) -or ($ticksSinceOcr -ge 10)) {
-        $lastFp = $fp
-        $ticksSinceOcr = 0
-        Run-OcrFrame $bmp
+      if ($null -eq $rectArr) {
+        if (-not $wasInactive) {
+          $wasInactive = $true
+          $lastFp = ''
+          Write-Output '{"inactive":true,"chunks":[]}'
+        }
+        Start-Sleep -Milliseconds 120
+        continue
+      }
+
+      $gx = [int]$rectArr[0]
+      $gy = [int]$rectArr[1]
+      $gw = [int]$rectArr[2]
+      $gh = [int]$rectArr[3]
+
+      $overlayHwnd = Read-OverlayHwnd
+      $isVisible = [HexWin32]::IsGameVisibleAndPinOverlay($lolHwnd, $overlayHwnd, $ParentPid, $gx, $gy, $gw, $gh)
+
+      if (-not $isVisible) {
+        if (-not $wasInactive) {
+          $wasInactive = $true
+          $lastFp = ''
+          Write-Output '{"inactive":true,"chunks":[]}'
+        }
+        Start-Sleep -Milliseconds 120
+        continue
+      }
+
+      # Game just became visible again -> trigger immediate OCR on this tick
+      $justActivated = $false
+      if ($wasInactive) {
+        $wasInactive = $false
+        $justActivated = $true
+        $lastFp = ''
+      }
+
+      # Run Z-order pinning every tick (~100ms), and OCR capture every 2nd tick (~200ms) or immediately on activation/force
+      if ($forceScan -or $justActivated -or (($tickCounter % 2) -eq 0)) {
+        $relX = [int]($gw * 0.04)
+        $relY = [int]($gh * 0.14)
+        $cropW = [int]($gw * 0.92)
+        $cropH = [int]($gh * 0.68)
+        $cropX = $gx + $relX
+        $cropY = $gy + $relY
+
+        Ensure-CaptureBuffers $cropW $cropH
+        $gfx.CopyFromScreen($cropX, $cropY, 0, 0, $sizeObj)
+        $info = Get-FingerprintAndBlack $bmp $cropW $cropH
+
+        # Fallback to PrintWindow if CopyFromScreen captured pure black (e.g. DX11 flip transition)
+        if ($info.isBlack) {
+          $pwOk = Try-PrintWindowCrop $lolHwnd $gw $gh $relX $relY $cropW $cropH $gfx
+          if ($pwOk) {
+            $info = Get-FingerprintAndBlack $bmp $cropW $cropH
+          }
+        }
+
+        if ($info.isBlack) {
+          Write-Output (ConvertTo-Json -InputObject ([PSCustomObject]@{
+            blackFrame = $true
+            gameRect = [PSCustomObject]@{ x = $gx; y = $gy; w = $gw; h = $gh }
+            chunks = @()
+          }) -Depth 4 -Compress)
+        } else {
+          $fp = $info.fp
+          $ticksSinceOcr++
+          if ($forceScan -or $justActivated -or ($fp -ne $lastFp) -or ($ticksSinceOcr -ge 10)) {
+            $lastFp = $fp
+            $ticksSinceOcr = 0
+            Run-OcrFrame $bmp $gx $gy $gw $gh $relX $relY
+          }
+        }
       }
     } catch {
-      # Skip transient screen lock / UAC frames
+      # Skip transient screen lock / UAC / game-close frames
     }
 
-    Start-Sleep -Milliseconds 200
+    Start-Sleep -Milliseconds 100
   }
 } finally {
-  $gfx.Dispose()
-  $bmp.Dispose()
+  if ($gfx -ne $null) { $gfx.Dispose() }
+  if ($bmp -ne $null) { $bmp.Dispose() }
 }
 `
 
@@ -363,17 +734,21 @@ export function matchChunksToCardBadges(
 
 let cachedWatchScriptPath: string | null = null
 
-function getOcrDir(): string {
+export function getOcrDir(): string {
   const dir = path.join(os.tmpdir(), 'HexLens-OCR')
   fs.mkdirSync(dir, { recursive: true })
   return dir
+}
+
+export function getOverlayStateFilePath(): string {
+  return path.join(getOcrDir(), `overlay-hwnd-${process.pid}.txt`)
 }
 
 function ensureWatchScript(): string {
   if (cachedWatchScriptPath && fs.existsSync(cachedWatchScriptPath)) {
     return cachedWatchScriptPath
   }
-  const scriptFile = path.join(getOcrDir(), 'watch-ocr-v4.ps1')
+  const scriptFile = path.join(getOcrDir(), 'watch-ocr-v5.ps1')
   fs.writeFileSync(scriptFile, WATCHER_POWERSHELL_SCRIPT, 'utf-8')
   cachedWatchScriptPath = scriptFile
   return scriptFile
@@ -382,11 +757,13 @@ function ensureWatchScript(): string {
 export class PersistentOcrWatcher extends EventEmitter {
   private proc: ChildProcess | null = null
   private forceFile: string
+  private overlayStateFile: string
   private running = false
 
-  constructor() {
+  constructor(overlayStateFile?: string) {
     super()
     this.forceFile = path.join(getOcrDir(), `force-scan-${process.pid}.flag`)
+    this.overlayStateFile = overlayStateFile ?? getOverlayStateFilePath()
   }
 
   public isRunning(): boolean {
@@ -411,7 +788,9 @@ export class PersistentOcrWatcher extends EventEmitter {
         '-ParentPid',
         String(process.pid),
         '-ForceFile',
-        this.forceFile
+        this.forceFile,
+        '-OverlayStateFile',
+        this.overlayStateFile
       ],
       {
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -438,7 +817,10 @@ export class PersistentOcrWatcher extends EventEmitter {
           } else if (Array.isArray(parsed.chunks)) {
             this.emit('frame', {
               ms: Number(parsed.ms ?? 0),
-              chunks: parsed.chunks
+              chunks: parsed.chunks,
+              gameRect: parsed.gameRect,
+              inactive: Boolean(parsed.inactive),
+              blackFrame: Boolean(parsed.blackFrame)
             } as WorkerFrameEvent)
           }
         } catch {
