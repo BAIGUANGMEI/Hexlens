@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react'
-import { Clock, Award, AlertCircle, Loader2, ChevronDown } from 'lucide-react'
+import { Clock, Award, AlertCircle, Loader2, ChevronDown, Gauge } from 'lucide-react'
 import { QUEUE_CATEGORY_LABELS } from '@shared/queues'
 import type {
   PlayerSearchResult,
@@ -150,6 +150,18 @@ export const SearchPage: React.FC<SearchPageProps> = ({
                       <Award className="w-3.5 h-3.5 text-blue-500" />
                       灵活组排：{formatRanked(result.summoner.rankedFlex)}
                     </span>
+                    {result.mmr && (
+                      <span
+                        style={{
+                          backgroundColor: `${result.mmr.tierColor}15`,
+                          color: result.mmr.tierColor
+                        }}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-semibold tabular-nums"
+                      >
+                        <Gauge className="w-3 h-3" />
+                        预估隐分 {result.mmr.mmr} · {result.mmr.equivalentTier}
+                      </span>
+                    )}
                   </div>
                 </div>
               </div>

@@ -1,5 +1,5 @@
 import React from 'react'
-import { Swords, RefreshCw, ExternalLink, Users, Shield } from 'lucide-react'
+import { Swords, RefreshCw, ExternalLink, Users, Shield, Gauge } from 'lucide-react'
 import { GAMEFLOW_ZH_MAP, POSITION_ZH_MAP } from '@shared/queues'
 import type {
   LcuConnectionState,
@@ -109,8 +109,25 @@ const PlayerCard: React.FC<{
           ))}
         </div>
 
-        {/* Winrate & KDA */}
+        {/* Winrate & KDA & MMR */}
         <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-100 space-y-1.5 tabular-nums">
+          {player.mmr && (
+            <div className="flex items-center justify-between pb-1.5 mb-1 border-b border-slate-200/70">
+              <span className="text-[10px] text-slate-500 inline-flex items-center gap-1">
+                <Gauge className="w-3 h-3 text-blue-500" />
+                预估隐分
+              </span>
+              <span className="text-xs font-bold text-slate-900">
+                {player.mmr.mmr}{' '}
+                <span
+                  style={{ color: player.mmr.tierColor }}
+                  className="text-[10px] font-semibold"
+                >
+                  {player.mmr.equivalentTier}
+                </span>
+              </span>
+            </div>
+          )}
           <div className="flex items-baseline justify-between">
             <span className="text-[11px] text-slate-500">近 {player.recentGames} 场胜率</span>
             <span className={`text-base font-bold ${winRateColorClass(player.winRate)}`}>
@@ -258,9 +275,23 @@ export const ChampSelectPage: React.FC<ChampSelectPageProps> = ({
         <div className="space-y-5">
           {/* Ally Team */}
           <div className="space-y-2.5">
-            <div className="flex items-center gap-1.5 text-xs font-semibold text-blue-700 px-1">
-              <Shield className="w-3.5 h-3.5" />
-              <span>己方阵营（{snapshot.allyTeam.length} 人）</span>
+            <div className="flex items-center justify-between px-1">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-blue-700">
+                <Shield className="w-3.5 h-3.5" />
+                <span>己方阵营（{snapshot.allyTeam.length} 人）</span>
+              </div>
+              {(() => {
+                const rated = snapshot.allyTeam.filter((p) => p.mmr)
+                if (rated.length === 0) return null
+                const avg = Math.round(
+                  rated.reduce((s, p) => s + (p.mmr?.mmr ?? 0), 0) / rated.length
+                )
+                return (
+                  <span className="text-xs font-semibold text-blue-700 bg-blue-50 px-2.5 py-0.5 rounded-full tabular-nums">
+                    己方均分 {avg}
+                  </span>
+                )
+              })()}
             </div>
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-5 gap-3.5">
               {snapshot.allyTeam.map((player) => (
@@ -278,9 +309,23 @@ export const ChampSelectPage: React.FC<ChampSelectPageProps> = ({
           {/* Enemy Team (InProgress) */}
           {snapshot.enemyTeam.length > 0 && (
             <div className="space-y-2.5">
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-rose-600 px-1">
-                <Shield className="w-3.5 h-3.5" />
-                <span>敌方阵营（{snapshot.enemyTeam.length} 人）</span>
+              <div className="flex items-center justify-between px-1">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-rose-600">
+                  <Shield className="w-3.5 h-3.5" />
+                  <span>敌方阵营（{snapshot.enemyTeam.length} 人）</span>
+                </div>
+                {(() => {
+                  const rated = snapshot.enemyTeam.filter((p) => p.mmr)
+                  if (rated.length === 0) return null
+                  const avg = Math.round(
+                    rated.reduce((s, p) => s + (p.mmr?.mmr ?? 0), 0) / rated.length
+                  )
+                  return (
+                    <span className="text-xs font-semibold text-rose-700 bg-rose-50 px-2.5 py-0.5 rounded-full tabular-nums">
+                      敌方均分 {avg}
+                    </span>
+                  )
+                })()}
               </div>
               <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-5 gap-3.5">
                 {snapshot.enemyTeam.map((player) => (

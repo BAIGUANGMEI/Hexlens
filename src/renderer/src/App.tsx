@@ -19,6 +19,7 @@ import { OverviewPage } from './pages/OverviewPage'
 import { SearchPage } from './pages/SearchPage'
 import { ChampSelectPage } from './pages/ChampSelectPage'
 import { AugmentAdvisorPage } from './pages/AugmentAdvisorPage'
+import { MmrPage } from './pages/MmrPage'
 import { AnalyticsPage } from './pages/AnalyticsPage'
 import { SettingsPage } from './pages/SettingsPage'
 
@@ -380,6 +381,10 @@ export const App: React.FC = () => {
 
             {activeTab === 'augments' && (
               <AugmentAdvisorPage metadata={metadata} settings={settings} />
+            )}
+
+            {activeTab === 'mmr' && (
+              <MmrPage onInspectPlayer={(riotId) => void executeSearch(riotId)} />
             )}
 
             {activeTab === 'analytics' && (

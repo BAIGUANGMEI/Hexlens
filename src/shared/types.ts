@@ -95,6 +95,8 @@ export interface MatchSummary {
   focusParticipant: ParticipantRecord
   participants: ParticipantRecord[]
   isDetailLoaded: boolean
+  avgMmr?: number
+  avgMmrTier?: string
 }
 
 export interface PlayerSearchResult {
@@ -103,6 +105,7 @@ export interface PlayerSearchResult {
   fromCache: boolean
   hasMore: boolean
   nextOffset: number
+  mmr?: PlayerMmrProfile | null
 }
 
 export interface MatchPageResult {
@@ -148,6 +151,7 @@ export interface LivePlayerAnalysis {
   recentForm: boolean[]
   recentGameIds: number[]
   premade?: PremadeTag | null
+  mmr?: PlayerMmrProfile | null
   topChampions: Array<{
     championId: number
     games: number
@@ -410,4 +414,40 @@ export interface OverlayWatcherStatus {
   mode: AugmentAdvisorMode
   detectedCount: number
   lastScanMs: number
+}
+
+export type MmrConfidence = 'high' | 'medium' | 'low'
+
+export interface PlayerMmrProfile {
+  puuid: string
+  gameName: string
+  tagLine: string
+  queueCategory: QueueFilter
+  mmr: number
+  uncertainty: number
+  equivalentTier: string
+  tierColor: string
+  confidence: MmrConfidence
+  games: number
+  wins: number
+  winRate: number
+  lobbyAvgMmr: number
+  rankAnchor: number | null
+  percentile: number
+  updatedAt: number
+}
+
+export interface MmrSystemSummary {
+  queueCategory: QueueFilter
+  totalPlayers: number
+  totalMatchesUsed: number
+  anchoredPlayers: number
+  computeMs: number
+  selfProfile: PlayerMmrProfile | null
+  leaderboard: PlayerMmrProfile[]
+  distribution: Array<{
+    tierLabel: string
+    minMmr: number
+    count: number
+  }>
 }

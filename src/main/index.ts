@@ -11,6 +11,7 @@ import { detectActiveChampion } from './lcu/liveClient'
 import { AugmentAdvisorService } from './augments/advisor'
 import { LiveAugmentOverlayController } from './augments/liveWatcher'
 import { OverlayWindowManager } from './overlay'
+import { HiddenMmrEngine } from './mmr/engine'
 import type {
   AppSettings,
   AugmentAdvisorMode,
@@ -21,7 +22,9 @@ import type {
   LocalAnalyticsSnapshot,
   MatchPageResult,
   MatchSummary,
+  MmrSystemSummary,
   OverlayWatcherStatus,
+  PlayerMmrProfile,
   PlayerSearchResult,
   QueueFilter
 } from '@shared/types'
@@ -37,6 +40,7 @@ let updater: GitHubUpdater
 let augmentAdvisor: AugmentAdvisorService
 let overlayManager: OverlayWindowManager
 let liveOverlayController: LiveAugmentOverlayController
+let mmrEngine: HiddenMmrEngine
 
 let lastTrackedPuuid: string | null = null
 let lastAdvisorChampionId: number | null = null
@@ -234,14 +238,29 @@ function createWindow(): void {
   })
 }
 
+function enrichMatchesWithMmr(matches: MatchSummary[]): MatchSummary[] {
+  if (matches.length === 0) return matches
+  const map = db.getMatchMmrMap(matches.map((m) => m.gameId))
+  return matches.map((m) => {
+    const info = map.get(m.gameId)
+    if (!info) return m
+    return {
+      ...m,
+      avgMmr: info.avgMmr,
+      avgMmrTier: info.equivalentTier
+    }
+  })
+}
+
 async function handleAutoSyncAfterGame(): Promise<void> {
   if (!connector.getStatus().connected) return
   try {
     const current = await lcuService.getCurrentSummoner()
     lastTrackedPuuid = current.puuid
     await lcuService.getMatchHistory(current.puuid, 10)
+    mmrEngine.recomputeAllCategories(lastTrackedPuuid)
     sendToRenderer('event:matches-synced')
-    sendToRenderer('event:toast', '对局结束，最新战绩已自动入库')
+    sendToRenderer('event:toast', '对局结束，最新战绩与隐藏分已自动更新')
   } catch {
     // ignore transient end-of-game sync failures
   }
@@ -319,13 +338,16 @@ function registerIpcHandlers(): void {
         const cachedSummoner = db.getSummonerByPuuid(recent[0].puuid)
         if (cachedSummoner) {
           lastTrackedPuuid = cachedSummoner.puuid
-          const cached = db.getCachedMatchesForPuuid(cachedSummoner.puuid, 20, 'all', 0)
+          const cached = enrichMatchesWithMmr(
+            db.getCachedMatchesForPuuid(cachedSummoner.puuid, 20, 'all', 0)
+          )
           return {
             summoner: cachedSummoner,
             matches: cached,
             fromCache: true,
             hasMore: cached.length >= 20,
-            nextOffset: cached.length
+            nextOffset: cached.length,
+            mmr: db.getPlayerMmr(cachedSummoner.puuid, 'all')
           }
         }
       }
@@ -336,21 +358,26 @@ function registerIpcHandlers(): void {
     lastTrackedPuuid = summoner.puuid
     try {
       const page = await lcuService.getMatchHistoryPage(summoner.puuid, 0, 20)
+      mmrEngine.recomputeAllCategories(lastTrackedPuuid)
       return {
         summoner,
-        matches: page.matches,
+        matches: enrichMatchesWithMmr(page.matches),
         fromCache: false,
         hasMore: page.hasMore,
-        nextOffset: page.nextOffset
+        nextOffset: page.nextOffset,
+        mmr: db.getPlayerMmr(summoner.puuid, 'all')
       }
     } catch {
-      const cached = db.getCachedMatchesForPuuid(summoner.puuid, 20, 'all', 0)
+      const cached = enrichMatchesWithMmr(
+        db.getCachedMatchesForPuuid(summoner.puuid, 20, 'all', 0)
+      )
       return {
         summoner,
         matches: cached,
         fromCache: true,
         hasMore: cached.length >= 20,
-        nextOffset: cached.length
+        nextOffset: cached.length,
+        mmr: db.getPlayerMmr(summoner.puuid, 'all')
       }
     }
   })
@@ -367,34 +394,42 @@ function registerIpcHandlers(): void {
         const summoner = await lcuService.lookupSummoner(cleaned)
         try {
           const page = await lcuService.getMatchHistoryPage(summoner.puuid, 0, 20)
+          mmrEngine.recomputeAllCategories(lastTrackedPuuid)
           return {
             summoner,
-            matches: page.matches,
+            matches: enrichMatchesWithMmr(page.matches),
             fromCache: false,
             hasMore: page.hasMore,
-            nextOffset: page.nextOffset
+            nextOffset: page.nextOffset,
+            mmr: db.getPlayerMmr(summoner.puuid, 'all')
           }
         } catch {
-          const cached = db.getCachedMatchesForPuuid(summoner.puuid, 20, 'all', 0)
+          const cached = enrichMatchesWithMmr(
+            db.getCachedMatchesForPuuid(summoner.puuid, 20, 'all', 0)
+          )
           return {
             summoner,
             matches: cached,
             fromCache: true,
             hasMore: cached.length >= 20,
-            nextOffset: cached.length
+            nextOffset: cached.length,
+            mmr: db.getPlayerMmr(summoner.puuid, 'all')
           }
         }
       }
 
       const offline = db.findSummonerOffline(cleaned)
       if (offline) {
-        const cached = db.getCachedMatchesForPuuid(offline.puuid, 20, 'all', 0)
+        const cached = enrichMatchesWithMmr(
+          db.getCachedMatchesForPuuid(offline.puuid, 20, 'all', 0)
+        )
         return {
           summoner: offline,
           matches: cached,
           fromCache: true,
           hasMore: cached.length >= 20,
-          nextOffset: cached.length
+          nextOffset: cached.length,
+          mmr: db.getPlayerMmr(offline.puuid, 'all')
         }
       }
 
@@ -407,12 +442,17 @@ function registerIpcHandlers(): void {
     async (_event, puuid: string, offset: number, pageSize = 20): Promise<MatchPageResult> => {
       if (connector.getStatus().connected) {
         try {
-          return await lcuService.getMatchHistoryPage(puuid, offset, pageSize)
+          const page = await lcuService.getMatchHistoryPage(puuid, offset, pageSize)
+          mmrEngine.recomputeAllCategories(lastTrackedPuuid)
+          return {
+            ...page,
+            matches: enrichMatchesWithMmr(page.matches)
+          }
         } catch {
           // fall through to offline cache
         }
       }
-      const cached = db.getCachedMatchesForPuuid(puuid, pageSize, 'all', offset)
+      const cached = enrichMatchesWithMmr(db.getCachedMatchesForPuuid(puuid, pageSize, 'all', offset))
       return {
         matches: cached,
         fromCache: true,
@@ -453,7 +493,18 @@ function registerIpcHandlers(): void {
         updatedAt: Date.now()
       }
     }
-    return lcuService.getLiveSessionSnapshot()
+    const snap = await lcuService.getLiveSessionSnapshot()
+    if (snap.mode !== 'idle') {
+      mmrEngine.recomputeAllCategories(lastTrackedPuuid)
+      const attach = (list: LiveSessionSnapshot['allyTeam']) =>
+        list.map((p) => ({
+          ...p,
+          mmr: p.puuid ? db.getPlayerMmr(p.puuid, 'all') : null
+        }))
+      snap.allyTeam = attach(snap.allyTeam)
+      snap.enemyTeam = attach(snap.enemyTeam)
+    }
+    return snap
   })
 
   ipcMain.handle(
@@ -495,6 +546,7 @@ function registerIpcHandlers(): void {
       const stats = await lcuService.deepSyncMatches(current.puuid, maxMatches, (progress) => {
         sendToRenderer('event:sync-progress', progress)
       })
+      mmrEngine.recomputeAllCategories(lastTrackedPuuid)
       return {
         analytics: db.getLocalAnalytics(current.puuid, queueFilter),
         totalFetched: stats.totalFetched,
@@ -582,6 +634,63 @@ function registerIpcHandlers(): void {
   ipcMain.handle('overlay:getLastHud', () => {
     return overlayManager.getLastPayload()
   })
+
+  ipcMain.handle(
+    'mmr:getSummary',
+    (
+      _event,
+      queueCategory: QueueFilter = 'all',
+      search = '',
+      minGames = 1
+    ): MmrSystemSummary => {
+      const existing = db.getMmrLeaderboard(queueCategory, search, minGames, 150)
+      if (existing.length === 0 && !search) {
+        return mmrEngine.recomputeCategory(queueCategory, lastTrackedPuuid)
+      }
+      const allForDist = db.getMmrLeaderboard(queueCategory, '', 1, 5000)
+      const buckets = [
+        { label: '黑铁/青铜', minMmr: 0, maxMmr: 1174 },
+        { label: '白银', minMmr: 1175, maxMmr: 1374 },
+        { label: '黄金', minMmr: 1375, maxMmr: 1574 },
+        { label: '铂金', minMmr: 1575, maxMmr: 1774 },
+        { label: '翡翠', minMmr: 1775, maxMmr: 1974 },
+        { label: '钻石', minMmr: 1975, maxMmr: 2224 },
+        { label: '大师+', minMmr: 2225, maxMmr: 9999 }
+      ]
+      const selfProfile = lastTrackedPuuid
+        ? db.getPlayerMmr(lastTrackedPuuid, queueCategory)
+        : null
+      return {
+        queueCategory,
+        totalPlayers: allForDist.length,
+        totalMatchesUsed: db.getAllMatchesForMmr(queueCategory).length,
+        anchoredPlayers: allForDist.filter((p) => p.rankAnchor !== null).length,
+        computeMs: 0,
+        selfProfile,
+        leaderboard: existing,
+        distribution: buckets.map((b) => ({
+          tierLabel: b.label,
+          minMmr: b.minMmr,
+          count: allForDist.filter((p) => p.mmr >= b.minMmr && p.mmr <= b.maxMmr).length
+        }))
+      }
+    }
+  )
+
+  ipcMain.handle(
+    'mmr:recompute',
+    (_event, queueCategory: QueueFilter = 'all'): MmrSystemSummary => {
+      mmrEngine.recomputeAllCategories(lastTrackedPuuid)
+      return mmrEngine.recomputeCategory(queueCategory, lastTrackedPuuid)
+    }
+  )
+
+  ipcMain.handle(
+    'mmr:getPlayer',
+    (_event, puuid: string, queueCategory: QueueFilter = 'all'): PlayerMmrProfile | null => {
+      return db.getPlayerMmr(puuid, queueCategory)
+    }
+  )
 }
 
 const gotSingleInstanceLock = app.requestSingleInstanceLock()
@@ -599,6 +708,13 @@ app.whenReady().then(async () => {
     settingsStore = new SettingsStore(userDataDir)
     db = new LocalDatabase(userDataDir)
     await db.init()
+
+    mmrEngine = new HiddenMmrEngine(db)
+    const recentSelf = db.getRecentSearches(1)
+    if (recentSelf.length > 0) {
+      lastTrackedPuuid = recentSelf[0].puuid
+    }
+    mmrEngine.recomputeAllCategories(lastTrackedPuuid)
 
     metadataManager = new MetadataManager(userDataDir)
     void metadataManager.refresh(false)

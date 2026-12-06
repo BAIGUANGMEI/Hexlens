@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react'
-import { RefreshCw, WifiOff, Award, Loader2, ChevronDown } from 'lucide-react'
+import { RefreshCw, WifiOff, Award, Loader2, ChevronDown, Gauge } from 'lucide-react'
 import { QUEUE_CATEGORY_LABELS } from '@shared/queues'
 import type {
   LcuConnectionState,
@@ -156,6 +156,18 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
                   <Award className="w-3.5 h-3.5 text-blue-500" />
                   灵活组排：{formatRanked(summoner?.rankedFlex)}
                 </span>
+                {currentResult?.mmr && (
+                  <span
+                    style={{
+                      backgroundColor: `${currentResult.mmr.tierColor}15`,
+                      color: currentResult.mmr.tierColor
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-semibold tabular-nums"
+                  >
+                    <Gauge className="w-3 h-3" />
+                    预估隐分 {currentResult.mmr.mmr} · {currentResult.mmr.equivalentTier}
+                  </span>
+                )}
               </div>
             </div>
           </div>

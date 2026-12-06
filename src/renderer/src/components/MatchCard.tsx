@@ -348,6 +348,12 @@ export const MatchCard: React.FC<MatchCardProps> = ({
           <div className="text-[11px] text-slate-400 mt-0.5 tabular-nums">
             {formatRelativeTime(detailMatch.gameCreation)} · {formatDuration(detailMatch.gameDuration)}
           </div>
+          {detailMatch.avgMmr && (
+            <div className="text-[10px] text-slate-500 mt-0.5 tabular-nums">
+              均分 <span className="font-semibold text-slate-700">{detailMatch.avgMmr}</span>
+              {detailMatch.avgMmrTier ? ` · ${detailMatch.avgMmrTier}` : ''}
+            </div>
+          )}
         </div>
 
         {/* Champion + Spells */}

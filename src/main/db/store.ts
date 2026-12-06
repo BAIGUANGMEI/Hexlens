@@ -10,6 +10,7 @@ import type {
   LocalChampionStat,
   MatchSummary,
   PartnerStat,
+  PlayerMmrProfile,
   QueueFilter,
   RecentSearchItem,
   SummonerProfile,
@@ -140,6 +141,38 @@ export class LocalDatabase {
         ON match_participants (puuid, game_creation DESC);
       CREATE INDEX IF NOT EXISTS idx_mp_puuid_cat
         ON match_participants (puuid, queue_category);
+
+      CREATE TABLE IF NOT EXISTS player_mmr (
+        puuid TEXT NOT NULL,
+        queue_category TEXT NOT NULL,
+        game_name TEXT NOT NULL DEFAULT '',
+        tag_line TEXT NOT NULL DEFAULT '',
+        mmr INTEGER NOT NULL,
+        uncertainty INTEGER NOT NULL,
+        equivalent_tier TEXT NOT NULL,
+        tier_color TEXT NOT NULL,
+        confidence TEXT NOT NULL,
+        games INTEGER NOT NULL,
+        wins INTEGER NOT NULL,
+        win_rate REAL NOT NULL,
+        lobby_avg_mmr INTEGER NOT NULL,
+        rank_anchor INTEGER,
+        percentile REAL NOT NULL DEFAULT 50,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (puuid, queue_category)
+      );
+
+      CREATE TABLE IF NOT EXISTS match_mmr (
+        game_id INTEGER PRIMARY KEY,
+        avg_mmr INTEGER NOT NULL,
+        blue_avg_mmr INTEGER NOT NULL,
+        red_avg_mmr INTEGER NOT NULL,
+        equivalent_tier TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_player_mmr_cat_score
+        ON player_mmr (queue_category, mmr DESC);
     `)
   }
 
@@ -981,8 +1014,300 @@ export class LocalDatabase {
 
   public clearAll(): void {
     const db = this.ensureDb()
-    db.run('DELETE FROM match_participants; DELETE FROM matches; DELETE FROM summoners;')
+    db.run(
+      'DELETE FROM match_participants; DELETE FROM matches; DELETE FROM summoners; DELETE FROM player_mmr; DELETE FROM match_mmr;'
+    )
     this.persistNow()
+  }
+
+  public getAllMatchesForMmr(queueFilter: QueueFilter = 'all'): Array<{
+    gameId: number
+    queueCategory: string
+    gameCreation: number
+    participants: Array<{
+      puuid: string
+      teamId: number
+      gameName: string
+      tagLine: string
+      win: boolean
+      kills: number
+      deaths: number
+      assists: number
+      totalDamage: number
+      placement?: number
+      perfScore?: number
+    }>
+  }> {
+    const db = this.ensureDb()
+    const sql =
+      queueFilter === 'all'
+        ? `SELECT game_id, queue_category, game_creation, payload_json
+           FROM matches
+           ORDER BY game_creation ASC`
+        : `SELECT game_id, queue_category, game_creation, payload_json
+           FROM matches
+           WHERE queue_category = ?
+           ORDER BY game_creation ASC`
+
+    const stmt = db.prepare(sql)
+    if (queueFilter !== 'all') stmt.bind([queueFilter])
+
+    const rows: Array<{
+      gameId: number
+      queueCategory: string
+      gameCreation: number
+      participants: Array<{
+        puuid: string
+        teamId: number
+        gameName: string
+        tagLine: string
+        win: boolean
+        kills: number
+        deaths: number
+        assists: number
+        totalDamage: number
+        placement?: number
+        perfScore?: number
+      }>
+    }> = []
+
+    while (stmt.step()) {
+      const r = stmt.getAsObject()
+      try {
+        const parsed = hydrateMatch(JSON.parse(String(r.payload_json)) as MatchSummary)
+        const parts = (parsed.participants ?? [])
+          .filter((p) => Boolean(p.puuid))
+          .map((p) => ({
+            puuid: p.puuid,
+            teamId: p.teamId ?? 100,
+            gameName: p.gameName ?? '',
+            tagLine: p.tagLine ?? '',
+            win: Boolean(p.win),
+            kills: p.kills ?? 0,
+            deaths: p.deaths ?? 0,
+            assists: p.assists ?? 0,
+            totalDamage: p.totalDamageDealtToChampions ?? 0,
+            placement: p.placement,
+            perfScore: p.perfScore
+          }))
+        if (parts.length >= 2) {
+          rows.push({
+            gameId: Number(r.game_id),
+            queueCategory: String(r.queue_category),
+            gameCreation: Number(r.game_creation),
+            participants: parts
+          })
+        }
+      } catch {
+        // ignore corrupt row
+      }
+    }
+    stmt.free()
+    return rows
+  }
+
+  public getAllSummonerRankAnchors(): Map<
+    string,
+    {
+      gameName: string
+      tagLine: string
+      rankedSolo: SummonerProfile['rankedSolo']
+      rankedFlex: SummonerProfile['rankedFlex']
+    }
+  > {
+    const db = this.ensureDb()
+    const map = new Map<
+      string,
+      {
+        gameName: string
+        tagLine: string
+        rankedSolo: SummonerProfile['rankedSolo']
+        rankedFlex: SummonerProfile['rankedFlex']
+      }
+    >()
+    const stmt = db.prepare(
+      `SELECT puuid, game_name, tag_line, ranked_solo_json, ranked_flex_json FROM summoners`
+    )
+    while (stmt.step()) {
+      const r = stmt.getAsObject()
+      map.set(String(r.puuid), {
+        gameName: String(r.game_name ?? ''),
+        tagLine: String(r.tag_line ?? ''),
+        rankedSolo: r.ranked_solo_json ? JSON.parse(String(r.ranked_solo_json)) : null,
+        rankedFlex: r.ranked_flex_json ? JSON.parse(String(r.ranked_flex_json)) : null
+      })
+    }
+    stmt.free()
+    return map
+  }
+
+  public saveMmrSnapshot(
+    queueCategory: QueueFilter,
+    profiles: PlayerMmrProfile[],
+    matchMmrs: Array<{
+      gameId: number
+      avgMmr: number
+      blueAvgMmr: number
+      redAvgMmr: number
+      equivalentTier: string
+    }>
+  ): void {
+    const db = this.ensureDb()
+    const now = Date.now()
+    db.run('DELETE FROM player_mmr WHERE queue_category = ?', [queueCategory])
+
+    for (const p of profiles) {
+      db.run(
+        `INSERT INTO player_mmr (
+          puuid, queue_category, game_name, tag_line, mmr, uncertainty,
+          equivalent_tier, tier_color, confidence, games, wins, win_rate,
+          lobby_avg_mmr, rank_anchor, percentile, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          p.puuid,
+          queueCategory,
+          p.gameName,
+          p.tagLine,
+          p.mmr,
+          p.uncertainty,
+          p.equivalentTier,
+          p.tierColor,
+          p.confidence,
+          p.games,
+          p.wins,
+          p.winRate,
+          p.lobbyAvgMmr,
+          p.rankAnchor,
+          p.percentile,
+          now
+        ]
+      )
+    }
+
+    if (queueCategory === 'all') {
+      for (const m of matchMmrs) {
+        db.run(
+          `INSERT INTO match_mmr (game_id, avg_mmr, blue_avg_mmr, red_avg_mmr, equivalent_tier, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(game_id) DO UPDATE SET
+             avg_mmr = excluded.avg_mmr,
+             blue_avg_mmr = excluded.blue_avg_mmr,
+             red_avg_mmr = excluded.red_avg_mmr,
+             equivalent_tier = excluded.equivalent_tier,
+             updated_at = excluded.updated_at`,
+          [m.gameId, m.avgMmr, m.blueAvgMmr, m.redAvgMmr, m.equivalentTier, now]
+        )
+      }
+    }
+
+    this.schedulePersist()
+  }
+
+  public getPlayerMmr(
+    puuid: string,
+    queueCategory: QueueFilter = 'all'
+  ): PlayerMmrProfile | null {
+    const db = this.ensureDb()
+    const stmt = db.prepare(
+      `SELECT * FROM player_mmr WHERE puuid = ? AND queue_category = ? LIMIT 1`
+    )
+    stmt.bind([puuid, queueCategory])
+    if (!stmt.step()) {
+      stmt.free()
+      return null
+    }
+    const r = stmt.getAsObject()
+    stmt.free()
+    return {
+      puuid: String(r.puuid),
+      gameName: String(r.game_name ?? ''),
+      tagLine: String(r.tag_line ?? ''),
+      queueCategory: String(r.queue_category) as QueueFilter,
+      mmr: Number(r.mmr ?? 1450),
+      uncertainty: Number(r.uncertainty ?? 180),
+      equivalentTier: String(r.equivalent_tier ?? '黄金 III'),
+      tierColor: String(r.tier_color ?? '#D97706'),
+      confidence: String(r.confidence ?? 'low') as PlayerMmrProfile['confidence'],
+      games: Number(r.games ?? 0),
+      wins: Number(r.wins ?? 0),
+      winRate: Number(r.win_rate ?? 0),
+      lobbyAvgMmr: Number(r.lobby_avg_mmr ?? 1450),
+      rankAnchor: r.rank_anchor !== null && r.rank_anchor !== undefined ? Number(r.rank_anchor) : null,
+      percentile: Number(r.percentile ?? 50),
+      updatedAt: Number(r.updated_at ?? 0)
+    }
+  }
+
+  public getMatchMmrMap(gameIds: number[]): Map<number, { avgMmr: number; equivalentTier: string }> {
+    const result = new Map<number, { avgMmr: number; equivalentTier: string }>()
+    if (gameIds.length === 0) return result
+    const db = this.ensureDb()
+    const placeholders = gameIds.map(() => '?').join(',')
+    const stmt = db.prepare(
+      `SELECT game_id, avg_mmr, equivalent_tier FROM match_mmr WHERE game_id IN (${placeholders})`
+    )
+    stmt.bind(gameIds)
+    while (stmt.step()) {
+      const r = stmt.getAsObject()
+      result.set(Number(r.game_id), {
+        avgMmr: Number(r.avg_mmr),
+        equivalentTier: String(r.equivalent_tier)
+      })
+    }
+    stmt.free()
+    return result
+  }
+
+  public getMmrLeaderboard(
+    queueCategory: QueueFilter = 'all',
+    search = '',
+    minGames = 1,
+    limit = 150
+  ): PlayerMmrProfile[] {
+    const db = this.ensureDb()
+    const cleaned = search.trim().toLowerCase()
+    const sql = cleaned
+      ? `SELECT * FROM player_mmr
+         WHERE queue_category = ? AND games >= ?
+           AND (lower(game_name) LIKE ? OR lower(game_name || '#' || tag_line) LIKE ?)
+         ORDER BY mmr DESC, games DESC
+         LIMIT ?`
+      : `SELECT * FROM player_mmr
+         WHERE queue_category = ? AND games >= ?
+         ORDER BY mmr DESC, games DESC
+         LIMIT ?`
+
+    const stmt = db.prepare(sql)
+    stmt.bind(
+      cleaned
+        ? [queueCategory, minGames, `%${cleaned}%`, `%${cleaned}%`, limit]
+        : [queueCategory, minGames, limit]
+    )
+
+    const items: PlayerMmrProfile[] = []
+    while (stmt.step()) {
+      const r = stmt.getAsObject()
+      items.push({
+        puuid: String(r.puuid),
+        gameName: String(r.game_name ?? ''),
+        tagLine: String(r.tag_line ?? ''),
+        queueCategory: String(r.queue_category) as QueueFilter,
+        mmr: Number(r.mmr ?? 1450),
+        uncertainty: Number(r.uncertainty ?? 180),
+        equivalentTier: String(r.equivalent_tier ?? '黄金 III'),
+        tierColor: String(r.tier_color ?? '#D97706'),
+        confidence: String(r.confidence ?? 'low') as PlayerMmrProfile['confidence'],
+        games: Number(r.games ?? 0),
+        wins: Number(r.wins ?? 0),
+        winRate: Number(r.win_rate ?? 0),
+        lobbyAvgMmr: Number(r.lobby_avg_mmr ?? 1450),
+        rankAnchor: r.rank_anchor !== null && r.rank_anchor !== undefined ? Number(r.rank_anchor) : null,
+        percentile: Number(r.percentile ?? 50),
+        updatedAt: Number(r.updated_at ?? 0)
+      })
+    }
+    stmt.free()
+    return items
   }
 
   private scalarCount(sql: string): number {

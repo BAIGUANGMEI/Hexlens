@@ -9,8 +9,10 @@ import type {
   LocalAnalyticsSnapshot,
   MatchPageResult,
   MatchSummary,
+  MmrSystemSummary,
   OverlayHudPayload,
   OverlayWatcherStatus,
+  PlayerMmrProfile,
   PlayerSearchResult,
   QueueFilter,
   RecentSearchItem,
@@ -176,6 +178,21 @@ const hexlensApi = {
       ipcRenderer.on('event:overlay-hud', listener)
       return () => ipcRenderer.removeListener('event:overlay-hud', listener)
     }
+  },
+  mmr: {
+    getSummary: (
+      queueCategory: QueueFilter = 'all',
+      search = '',
+      minGames = 1
+    ): Promise<MmrSystemSummary> =>
+      ipcRenderer.invoke('mmr:getSummary', queueCategory, search, minGames),
+    recompute: (queueCategory: QueueFilter = 'all'): Promise<MmrSystemSummary> =>
+      ipcRenderer.invoke('mmr:recompute', queueCategory),
+    getPlayer: (
+      puuid: string,
+      queueCategory: QueueFilter = 'all'
+    ): Promise<PlayerMmrProfile | null> =>
+      ipcRenderer.invoke('mmr:getPlayer', puuid, queueCategory)
   }
 }
 
