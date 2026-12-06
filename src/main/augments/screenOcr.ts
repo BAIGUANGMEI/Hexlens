@@ -49,7 +49,7 @@ function Write-DebugLog([string]$msg) {
 }
 
 if ($DebugLogFile) {
-  try { Set-Content -LiteralPath $DebugLogFile -Value "=== HexLens OCR v6 started $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" -Encoding UTF8 -ErrorAction SilentlyContinue } catch {}
+  try { Set-Content -LiteralPath $DebugLogFile -Value "=== HexLens OCR v7 started $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" -Encoding UTF8 -ErrorAction SilentlyContinue } catch {}
 }
 
 Add-Type -TypeDefinition @"
@@ -249,21 +249,41 @@ if ($null -eq $engine) {
 
 $bmp = $null
 $gfx = $null
+$ocrBmp = $null
+$ocrGfx = $null
 $curCropW = 0
 $curCropH = 0
+$curOcrW = 0
+$curOcrH = 0
 $sizeObj = $null
 
 function Ensure-CaptureBuffers([int]$w, [int]$h) {
   if ($script:bmp -ne $null -and $script:curCropW -eq $w -and $script:curCropH -eq $h) {
     return
   }
+  if ($script:ocrGfx -ne $null) { $script:ocrGfx.Dispose(); $script:ocrGfx = $null }
+  if ($script:ocrBmp -ne $null) { $script:ocrBmp.Dispose(); $script:ocrBmp = $null }
   if ($script:gfx -ne $null) { $script:gfx.Dispose(); $script:gfx = $null }
   if ($script:bmp -ne $null) { $script:bmp.Dispose(); $script:bmp = $null }
+
   $script:curCropW = $w
   $script:curCropH = $h
   $script:bmp = New-Object System.Drawing.Bitmap($w, $h, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
   $script:gfx = [System.Drawing.Graphics]::FromImage($script:bmp)
   $script:sizeObj = New-Object System.Drawing.Size($w, $h)
+
+  # Downscale 4K/ultrawide captures to max 1920px width for 4-8x faster OCR & lower WIC memory
+  if ($w -gt 1920) {
+    $scale = 1920.0 / $w
+    $script:curOcrW = 1920
+    $script:curOcrH = [Math]::Max(100, [int][Math]::Round($h * $scale))
+    $script:ocrBmp = New-Object System.Drawing.Bitmap($script:curOcrW, $script:curOcrH, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
+    $script:ocrGfx = [System.Drawing.Graphics]::FromImage($script:ocrBmp)
+    $script:ocrGfx.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::Bilinear
+  } else {
+    $script:curOcrW = $w
+    $script:curOcrH = $h
+  }
 }
 
 function Read-OverlayHwnd() {
@@ -299,7 +319,7 @@ function Get-FingerprintAndBlack($bitmap, [int]$w, [int]$h) {
       [void]$sb.Append([char](48 + ($c.B -shr 5)))
     }
   }
-  return @{ fp = $sb.ToString(); isBlack = ($maxCh -le 6) }
+  return @{ fp = $sb.ToString(); isBlack = ($maxCh -le 14); maxCh = $maxCh }
 }
 
 function Try-PrintWindowCrop([IntPtr]$lolHwnd, [int]$gw, [int]$gh, [int]$relX, [int]$relY, [int]$cw, [int]$ch, $destGfx) {
@@ -330,64 +350,89 @@ function Try-PrintWindowCrop([IntPtr]$lolHwnd, [int]$gw, [int]$gh, [int]$relX, [
   }
 }
 
-function Run-OcrFrame($bitmap, [int]$gx, [int]$gy, [int]$gw, [int]$gh, [int]$relX, [int]$relY) {
+function Run-OcrFrame($bitmap, [int]$gx, [int]$gy, [int]$gw, [int]$gh, [int]$relX, [int]$relY, [int]$cw, [int]$ch, [string]$captureSrc, [int]$maxCh) {
   $sw = [System.Diagnostics.Stopwatch]::StartNew()
-  $ms = New-Object System.IO.MemoryStream
-  $bitmap.Save($ms, [System.Drawing.Imaging.ImageFormat]::Bmp)
-  $ms.Position = 0
-  $ras = [System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($ms)
-  $decoder = AwaitOp ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($ras)) ([Windows.Graphics.Imaging.BitmapDecoder])
-  $sbm = AwaitOp ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
-  $res = AwaitOp ($engine.RecognizeAsync($sbm)) ([Windows.Media.Ocr.OcrResult])
-  $ras.Dispose()
-  $ms.Dispose()
+  $targetBmp = $bitmap
+  $scaleX = 1.0
+  $scaleY = 1.0
+  if ($script:ocrBmp -ne $null -and $script:ocrGfx -ne $null) {
+    $script:ocrGfx.DrawImage($bitmap, 0, 0, $script:curOcrW, $script:curOcrH)
+    $targetBmp = $script:ocrBmp
+    $scaleX = [double]$cw / [double]$script:curOcrW
+    $scaleY = [double]$ch / [double]$script:curOcrH
+  }
+
+  $ms = $null
+  $ras = $null
+  $sbm = $null
+  $res = $null
+  try {
+    $ms = New-Object System.IO.MemoryStream
+    $targetBmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Bmp)
+    $ms.Position = 0
+    $ras = [System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($ms)
+    $decoder = AwaitOp ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($ras)) ([Windows.Graphics.Imaging.BitmapDecoder])
+    $sbm = AwaitOp ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+    $res = AwaitOp ($engine.RecognizeAsync($sbm)) ([Windows.Media.Ocr.OcrResult])
+  } finally {
+    if ($sbm -ne $null) { try { $sbm.Dispose() } catch {} }
+    if ($ras -ne $null) { try { $ras.Dispose() } catch {} }
+    if ($ms -ne $null) { try { $ms.Dispose() } catch {} }
+  }
   $sw.Stop()
 
-  $gapThreshold = [double]([Math]::Max(24, $gw * 0.024))
+  $gapThreshold = [double]([Math]::Max(18, $script:curOcrW * 0.024))
   $chunks = @()
-  foreach ($line in $res.Lines) {
-    $words = @($line.Words)
-    if ($words.Count -eq 0) { continue }
-    $curText = $words[0].Text
-    $curX1 = [double]$words[0].BoundingRect.X
-    $curY1 = [double]$words[0].BoundingRect.Y
-    $curX2 = $curX1 + [double]$words[0].BoundingRect.Width
-    $curY2 = $curY1 + [double]$words[0].BoundingRect.Height
+  if ($res -ne $null) {
+    foreach ($line in $res.Lines) {
+      $words = @($line.Words)
+      if ($words.Count -eq 0) { continue }
+      $curText = $words[0].Text
+      $curX1 = [double]$words[0].BoundingRect.X
+      $curY1 = [double]$words[0].BoundingRect.Y
+      $curX2 = $curX1 + [double]$words[0].BoundingRect.Width
+      $curY2 = $curY1 + [double]$words[0].BoundingRect.Height
 
-    for ($i = 1; $i -lt $words.Count; $i++) {
-      $w = $words[$i]
-      $wx1 = [double]$w.BoundingRect.X
-      $wy1 = [double]$w.BoundingRect.Y
-      $wx2 = $wx1 + [double]$w.BoundingRect.Width
-      $wy2 = $wy1 + [double]$w.BoundingRect.Height
-      $gap = $wx1 - $curX2
+      for ($i = 1; $i -lt $words.Count; $i++) {
+        $w = $words[$i]
+        $wx1 = [double]$w.BoundingRect.X
+        $wy1 = [double]$w.BoundingRect.Y
+        $wx2 = $wx1 + [double]$w.BoundingRect.Width
+        $wy2 = $wy1 + [double]$w.BoundingRect.Height
+        $gap = $wx1 - $curX2
 
-      if ($gap -gt $gapThreshold) {
-        $chunks += [PSCustomObject]@{
-          text = $curText
-          xCenterRatio = [Math]::Round(($relX + ($curX1 + $curX2) / 2.0) / $gw, 4)
-          yRatio = [Math]::Round(($relY + $curY1) / $gh, 4)
-          wRatio = [Math]::Round(($curX2 - $curX1) / $gw, 4)
-          hRatio = [Math]::Round(($curY2 - $curY1) / $gh, 4)
+        if ($gap -gt $gapThreshold) {
+          $chunks += [PSCustomObject]@{
+            text = $curText
+            xCenterRatio = [Math]::Round(($relX + (($curX1 + $curX2) / 2.0) * $scaleX) / $gw, 4)
+            yRatio = [Math]::Round(($relY + $curY1 * $scaleY) / $gh, 4)
+            wRatio = [Math]::Round((($curX2 - $curX1) * $scaleX) / $gw, 4)
+            hRatio = [Math]::Round((($curY2 - $curY1) * $scaleY) / $gh, 4)
+          }
+          $curText = $w.Text
+          $curX1 = $wx1; $curY1 = $wy1; $curX2 = $wx2; $curY2 = $wy2
+        } else {
+          $curText += $w.Text
+          if ($wx2 -gt $curX2) { $curX2 = $wx2 }
+          if ($wy1 -lt $curY1) { $curY1 = $wy1 }
+          if ($wy2 -gt $curY2) { $curY2 = $wy2 }
         }
-        $curText = $w.Text
-        $curX1 = $wx1; $curY1 = $wy1; $curX2 = $wx2; $curY2 = $wy2
-      } else {
-        $curText += $w.Text
-        if ($wx2 -gt $curX2) { $curX2 = $wx2 }
-        if ($wy1 -lt $curY1) { $curY1 = $wy1 }
-        if ($wy2 -gt $curY2) { $curY2 = $wy2 }
+      }
+
+      $chunks += [PSCustomObject]@{
+        text = $curText
+        xCenterRatio = [Math]::Round(($relX + (($curX1 + $curX2) / 2.0) * $scaleX) / $gw, 4)
+        yRatio = [Math]::Round(($relY + $curY1 * $scaleY) / $gh, 4)
+        wRatio = [Math]::Round((($curX2 - $curX1) * $scaleX) / $gw, 4)
+        hRatio = [Math]::Round((($curY2 - $curY1) * $scaleY) / $gh, 4)
       }
     }
-
-    $chunks += [PSCustomObject]@{
-      text = $curText
-      xCenterRatio = [Math]::Round(($relX + ($curX1 + $curX2) / 2.0) / $gw, 4)
-      yRatio = [Math]::Round(($relY + $curY1) / $gh, 4)
-      wRatio = [Math]::Round(($curX2 - $curX1) / $gw, 4)
-      hRatio = [Math]::Round(($curY2 - $curY1) / $gh, 4)
-    }
   }
+
+  if ($chunks.Count -eq 0 -and $script:hadChunksRecently) {
+    Write-DebugLog "OCR_ZERO_CHUNKS ms=$($sw.ElapsedMilliseconds) src=$captureSrc maxCh=$maxCh ocrSize=$($script:curOcrW)x$($script:curOcrH)"
+  }
+  $script:hadChunksRecently = ($chunks.Count -gt 0)
 
   $payload = [PSCustomObject]@{
     ms = $sw.ElapsedMilliseconds
@@ -404,6 +449,7 @@ $ticksParentCheck = 0
 $tickCounter = 0
 $lastState = ''
 $lastLoggedRect = ''
+$script:hadChunksRecently = $false
 
 try {
   while ($true) {
@@ -493,18 +539,20 @@ try {
 
         Ensure-CaptureBuffers $cropW $cropH
         $gfx.CopyFromScreen($cropX, $cropY, 0, 0, $sizeObj)
+        $captureSrc = 'copy'
         $info = Get-FingerprintAndBlack $bmp $cropW $cropH
 
         # Fallback to PrintWindow if CopyFromScreen captured pure black (e.g. DX11 flip transition)
         if ($info.isBlack) {
           $pwOk = Try-PrintWindowCrop $lolHwnd $gw $gh $relX $relY $cropW $cropH $gfx
           if ($pwOk) {
+            $captureSrc = 'pw'
             $info = Get-FingerprintAndBlack $bmp $cropW $cropH
           }
         }
 
         if ($info.isBlack) {
-          Write-DebugLog "BLACK_FRAME (CopyFromScreen & PrintWindow both black)"
+          Write-DebugLog "BLACK_FRAME src=$captureSrc maxCh=$($info.maxCh)"
           Write-Output (ConvertTo-Json -InputObject ([PSCustomObject]@{
             blackFrame = $true
             gameRect = [PSCustomObject]@{ x = $gx; y = $gy; w = $gw; h = $gh }
@@ -516,7 +564,7 @@ try {
           if ($forceScan -or $justActivated -or ($fp -ne $lastFp) -or ($ticksSinceOcr -ge 10)) {
             $lastFp = $fp
             $ticksSinceOcr = 0
-            Run-OcrFrame $bmp $gx $gy $gw $gh $relX $relY
+            Run-OcrFrame $bmp $gx $gy $gw $gh $relX $relY $cropW $cropH $captureSrc $info.maxCh
           }
         }
       }
@@ -527,6 +575,8 @@ try {
     Start-Sleep -Milliseconds 100
   }
 } finally {
+  if ($ocrGfx -ne $null) { $ocrGfx.Dispose() }
+  if ($ocrBmp -ne $null) { $ocrBmp.Dispose() }
   if ($gfx -ne $null) { $gfx.Dispose() }
   if ($bmp -ne $null) { $bmp.Dispose() }
 }
@@ -717,7 +767,7 @@ function ensureWatchScript(): string {
   if (cachedWatchScriptPath && fs.existsSync(cachedWatchScriptPath)) {
     return cachedWatchScriptPath
   }
-  const scriptFile = path.join(getOcrDir(), 'watch-ocr-v6.ps1')
+  const scriptFile = path.join(getOcrDir(), 'watch-ocr-v7.ps1')
   fs.writeFileSync(scriptFile, WATCHER_POWERSHELL_SCRIPT, 'utf-8')
   cachedWatchScriptPath = scriptFile
   return scriptFile

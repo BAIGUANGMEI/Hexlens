@@ -69,16 +69,14 @@ export const OverlayView: React.FC = () => {
       {hud.badges.map((badge) => {
         const visual = TIER_VISUALS[badge.grade]
         const leftPct = Math.max(6, Math.min(94, badge.xCenterRatio * 100))
-        // Anchor directly above the card title text so it sits cleanly inside the top of the card
-        const topPct = Math.max(5, Math.min(88, badge.yRatio * 100))
 
         return (
           <div
             key={`${badge.augmentId}-${Math.round(leftPct)}`}
             style={{
               left: `${leftPct}%`,
-              top: `${topPct}%`,
-              transform: 'translate(-50%, -140%)'
+              bottom: '8px',
+              transform: 'translateX(-50%)'
             }}
             className="fixed transition-all duration-150 ease-out"
           >

@@ -11,6 +11,7 @@ import {
 export class OverlayWindowManager {
   private win: BrowserWindow | null = null
   private lastBoundsKey = ''
+  private lastMinYRatio = 0.45
   private overlayStateFile = getOverlayStateFilePath()
   private lastPayload: OverlayHudPayload = {
     visible: false,
@@ -50,13 +51,12 @@ export class OverlayWindowManager {
     const display = screen.getPrimaryDisplay()
     const { x, y, width, height } = display.bounds
 
-    // Keep height at height - 1 so Windows DWM never classifies this transparent
-    // overlay as a competing exact-fullscreen surface behind DirectX games.
+    // Initialize as a compact floating ribbon (never an exact-fullscreen 4K surface)
     this.win = new BrowserWindow({
       x,
-      y,
+      y: y + Math.round(height * 0.3),
       width,
-      height: Math.max(100, height - 1),
+      height: 148,
       frame: false,
       transparent: true,
       resizable: false,
@@ -96,10 +96,10 @@ export class OverlayWindowManager {
     return this.win
   }
 
-  public syncBounds(gameRect?: GameScreenRect | null): void {
+  public syncBounds(gameRect?: GameScreenRect | null, minTitleYRatio?: number): void {
     if (!this.win || this.win.isDestroyed()) return
 
-    let target: { x: number; y: number; width: number; height: number }
+    let base: { x: number; y: number; width: number; height: number }
     if (gameRect && gameRect.w >= 640 && gameRect.h >= 400) {
       const dip = screen.screenToDipRect(this.win, {
         x: Math.round(gameRect.x),
@@ -107,22 +107,40 @@ export class OverlayWindowManager {
         width: Math.round(gameRect.w),
         height: Math.round(gameRect.h)
       })
-      target = {
+      base = {
         x: Math.round(dip.x),
         y: Math.round(dip.y),
         width: Math.max(200, Math.round(dip.width)),
-        height: Math.max(100, Math.round(dip.height) - 1)
+        height: Math.max(100, Math.round(dip.height))
       }
     } else {
       const { x, y, width, height } = screen.getPrimaryDisplay().bounds
-      target = { x, y, width, height: Math.max(100, height - 1) }
+      base = { x, y, width, height }
+    }
+
+    // Position the overlay as a slim horizontal ribbon strictly ABOVE the card title row
+    // so it NEVER covers card titles/descriptions/reroll buttons or fights 4K DX11 DWM capture.
+    const stripH = 148
+    if (typeof minTitleYRatio === 'number' && minTitleYRatio > 0.12 && minTitleYRatio < 0.9) {
+      this.lastMinYRatio = minTitleYRatio
+    }
+    const anchorRatio = this.lastMinYRatio
+    const titleTopDipY = Math.round(base.y + anchorRatio * base.height)
+    const snappedTop = Math.floor((titleTopDipY - stripH - 6) / 8) * 8
+    const stripTop = Math.max(base.y, Math.min(base.y + base.height - stripH - 2, snappedTop))
+
+    const target = {
+      x: base.x,
+      y: stripTop,
+      width: base.width,
+      height: stripH
     }
 
     const key = `${target.x},${target.y},${target.width},${target.height}`
     if (key === this.lastBoundsKey) return
     this.lastBoundsKey = key
     this.win.setBounds(target)
-    appendOverlayDebugLog(`SYNC_BOUNDS dip=${key}`)
+    appendOverlayDebugLog(`SYNC_BOUNDS ribbon=${key} titleY=${titleTopDipY}`)
   }
 
   public getLastPayload(): OverlayHudPayload {
@@ -138,7 +156,8 @@ export class OverlayWindowManager {
     }
 
     const win = this.ensureWindow()
-    this.syncBounds(gameRect)
+    const minYRatio = Math.min(...payload.badges.map((b) => b.yRatio))
+    this.syncBounds(gameRect, minYRatio)
     win.setAlwaysOnTop(true, 'screen-saver', 1)
     win.setIgnoreMouseEvents(true)
 
