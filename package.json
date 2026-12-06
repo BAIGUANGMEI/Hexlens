@@ -1,6 +1,6 @@
 {
   "name": "hexlens",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "HexLens - 英雄联盟国服战绩查询与海克斯数据分析桌面软件",
   "author": "BAIGUANGMEI",
   "license": "MIT",
@@ -18,8 +18,9 @@
     "typecheck:node": "tsc --noEmit -p tsconfig.node.json --composite false",
     "typecheck:web": "tsc --noEmit -p tsconfig.web.json --composite false",
     "typecheck": "pnpm run typecheck:node && pnpm run typecheck:web",
-    "dist:win": "pnpm run build && electron-builder --win --publish never",
-    "dist:portable": "pnpm run build && electron-builder --win portable --publish never"
+    "prepare:ocr": "node scripts/prepare-rapidocr.mjs",
+    "dist:win": "pnpm run prepare:ocr && pnpm run build && electron-builder --win --publish never",
+    "dist:portable": "pnpm run prepare:ocr && pnpm run build && electron-builder --win portable --publish never"
   },
   "dependencies": {
     "lucide-react": "^0.487.0",

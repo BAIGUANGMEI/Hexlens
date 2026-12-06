@@ -9,6 +9,8 @@ files:
 extraResources:
   - from: node_modules/sql.js/dist/sql-wasm.wasm
     to: sql-wasm.wasm
+  - from: build/rapidocr
+    to: rapidocr
 asarUnpack:
   - "**/*.wasm"
 win:

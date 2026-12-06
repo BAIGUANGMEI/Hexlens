@@ -883,6 +883,7 @@ app.on('will-quit', () => {
 app.on('before-quit', () => {
   isQuitting = true
   if (endOfGameSyncTimer) clearTimeout(endOfGameSyncTimer)
+  liveOverlayController?.dispose()
   connector?.stop()
   db?.close()
 })

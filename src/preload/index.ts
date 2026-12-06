@@ -181,6 +181,55 @@ const hexlensApi = {
       return () => ipcRenderer.removeListener('event:overlay-hud', listener)
     }
   },
+  capture: {
+    onStart: (
+      callback: (cfg: {
+        sourceId: string
+        sourceKind: 'wgc-window' | 'dxgi-screen'
+        subRectNorm: { x: number; y: number; w: number; h: number }
+        bandRel: { x: number; y: number; w: number; h: number }
+        intervalMs: number
+      }) => void
+    ): (() => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, cfg: Parameters<typeof callback>[0]): void =>
+        callback(cfg)
+      ipcRenderer.on('event:capture-start', listener)
+      return () => ipcRenderer.removeListener('event:capture-start', listener)
+    },
+    onStop: (callback: () => void): (() => void) => {
+      const listener = (): void => callback()
+      ipcRenderer.on('event:capture-stop', listener)
+      return () => ipcRenderer.removeListener('event:capture-stop', listener)
+    },
+    onPause: (callback: (paused: boolean) => void): (() => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, paused: boolean): void => callback(paused)
+      ipcRenderer.on('event:capture-pause', listener)
+      return () => ipcRenderer.removeListener('event:capture-pause', listener)
+    },
+    onForce: (callback: () => void): (() => void) => {
+      const listener = (): void => callback()
+      ipcRenderer.on('event:capture-force', listener)
+      return () => ipcRenderer.removeListener('event:capture-force', listener)
+    },
+    sendFrame: (payload: {
+      base64: string
+      width: number
+      height: number
+      fp: string
+      maxCh: number
+      captureMs: number
+      sourceKind: 'wgc-window' | 'dxgi-screen'
+    }): void => {
+      ipcRenderer.send('capture:frame', payload)
+    },
+    sendStatus: (payload: {
+      kind: 'started' | 'error' | 'ended' | 'blank'
+      sourceKind?: 'wgc-window' | 'dxgi-screen'
+      detail?: string
+    }): void => {
+      ipcRenderer.send('capture:status', payload)
+    }
+  },
   mmr: {
     getSummary: (
       queueCategory: QueueFilter = 'all',

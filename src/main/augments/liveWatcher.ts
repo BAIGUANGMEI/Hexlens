@@ -9,36 +9,33 @@ import type { MetadataManager } from '../assets/metadata'
 import type { AugmentAdvisorService } from './advisor'
 import type { OverlayWindowManager } from '../overlay'
 import { detectActiveChampion } from '../lcu/liveClient'
-import { captureGameCardBand, type CaptureSourceKind } from './dxgiCapturer'
+import { RAPID_CARD_BAND, RapidOcrEngine } from './rapidOcrEngine'
+import { PersistentStreamCapturer, type StreamFrameEvent } from './streamCapturer'
 import {
   appendOverlayDebugLog,
   matchChunksToCardBadges,
   PersistentOcrWorker,
   type GameScreenRect,
-  type WorkerOcrEvent,
+  type OcrChunk,
   type WorkerStateEvent
 } from './screenOcr'
 
 export class LiveAugmentOverlayController extends EventEmitter {
-  private ocrWorker = new PersistentOcrWorker()
+  private winStateWorker = new PersistentOcrWorker()
+  private streamCapturer = new PersistentStreamCapturer()
+  private rapidOcr = new RapidOcrEngine()
+
   private champPollTimer: NodeJS.Timeout | null = null
-  private captureTimer: NodeJS.Timeout | null = null
   private liveDetectHeartbeat: NodeJS.Timeout | null = null
   private activeGuide: ChampionAugmentGuide | null = null
   private activeMode: AugmentAdvisorMode = 'hex-aram'
 
   private gameActive = false
   private currentGameRect: GameScreenRect | null = null
-  private captureInFlight = false
-  private forceNextCapture = false
-  private lastFingerprint = ''
-  private ticksSinceSubmit = 0
-  private lastSubmitAt = 0
-
-  private preferWindowCapture = true
-  private lastCaptureSource: CaptureSourceKind | null = null
-  private lastCaptureMs = 0
+  private ocrInFlight = false
+  private queuedFrame: StreamFrameEvent | null = null
   private zeroChunkStreak = 0
+  private loggedFirstFrame = false
 
   private emptyStreak = 0
   private lastScanMs = 0
@@ -55,25 +52,26 @@ export class LiveAugmentOverlayController extends EventEmitter {
   ) {
     super()
 
-    this.ocrWorker.on('state', (evt: WorkerStateEvent) => {
+    this.winStateWorker.on('state', (evt: WorkerStateEvent) => {
       this.handleGameState(evt)
     })
 
-    this.ocrWorker.on('ocr', (evt: WorkerOcrEvent) => {
-      this.handleOcrResult(evt)
-    })
-
-    this.ocrWorker.on('stopped', () => {
+    this.winStateWorker.on('stopped', () => {
       this.gameActive = false
+      this.streamCapturer.pause()
       this.overlay.hide('worker_stopped')
       this.detectedCount = 0
       this.emitStatus()
     })
 
+    this.streamCapturer.on('frame', (frame: StreamFrameEvent) => {
+      this.handleStreamFrame(frame)
+    })
+
     // Safety heartbeat: detect active game via Riot Live Client Data API (127.0.0.1:2999)
     // even if LCU misses a phase transition or HexLens is launched mid-game
     this.liveDetectHeartbeat = setInterval(() => {
-      if (!this.enabled || this.ocrWorker.isRunning()) return
+      if (!this.enabled || this.winStateWorker.isRunning()) return
       void this.probeLiveClientAndStart()
     }, 4500)
   }
@@ -112,7 +110,7 @@ export class LiveAugmentOverlayController extends EventEmitter {
 
   public getStatus(): OverlayWatcherStatus {
     return {
-      running: this.ocrWorker.isRunning(),
+      running: this.winStateWorker.isRunning(),
       championId: this.activeGuide?.championId ?? null,
       championName: this.activeGuide?.championName ?? '',
       mode: this.activeMode,
@@ -145,8 +143,11 @@ export class LiveAugmentOverlayController extends EventEmitter {
       await this.resolveAndLoadActiveChampion()
     }
 
-    if (!this.ocrWorker.isRunning()) {
-      this.ocrWorker.start()
+    // Warm up resident RapidOCR PP-OCRv4 C++ ONNX process in parallel
+    void this.rapidOcr.start()
+
+    if (!this.winStateWorker.isRunning()) {
+      this.winStateWorker.start()
     }
 
     if (!this.champPollTimer) {
@@ -157,12 +158,6 @@ export class LiveAugmentOverlayController extends EventEmitter {
       }, 2500)
     }
 
-    if (!this.captureTimer) {
-      this.captureTimer = setInterval(() => {
-        void this.captureTick()
-      }, 260)
-    }
-
     this.emitStatus()
   }
 
@@ -170,7 +165,7 @@ export class LiveAugmentOverlayController extends EventEmitter {
     overrideChampionId?: number | null,
     overrideMode?: AugmentAdvisorMode
   ): Promise<OverlayWatcherStatus> {
-    if (!this.ocrWorker.isRunning()) {
+    if (!this.winStateWorker.isRunning()) {
       await this.start(overrideChampionId, overrideMode)
     } else if (overrideChampionId) {
       await this.loadChampionGuide(overrideChampionId, overrideMode ?? this.activeMode)
@@ -179,9 +174,7 @@ export class LiveAugmentOverlayController extends EventEmitter {
     }
 
     this.lastBadgesSignature = ''
-    this.lastFingerprint = ''
-    this.forceNextCapture = true
-    void this.captureTick()
+    this.streamCapturer.forceFrame()
     return this.getStatus()
   }
 
@@ -190,17 +183,16 @@ export class LiveAugmentOverlayController extends EventEmitter {
       clearInterval(this.champPollTimer)
       this.champPollTimer = null
     }
-    if (this.captureTimer) {
-      clearInterval(this.captureTimer)
-      this.captureTimer = null
-    }
-    this.ocrWorker.stop()
+    this.streamCapturer.stop()
+    this.winStateWorker.stop()
+    this.rapidOcr.stop()
     this.overlay.hide('controller_stop')
     this.activeGuide = null
     this.gameActive = false
     this.currentGameRect = null
-    this.captureInFlight = false
-    this.lastFingerprint = ''
+    this.ocrInFlight = false
+    this.queuedFrame = null
+    this.loggedFirstFrame = false
     this.emptyStreak = 0
     this.zeroChunkStreak = 0
     this.detectedCount = 0
@@ -239,8 +231,9 @@ export class LiveAugmentOverlayController extends EventEmitter {
   private handleGameState(evt: WorkerStateEvent): void {
     if (!evt.active) {
       this.gameActive = false
+      this.queuedFrame = null
       this.emptyStreak = 0
-      this.lastFingerprint = ''
+      this.streamCapturer.pause()
       if (this.lastBadgesSignature !== '' || this.detectedCount > 0) {
         this.lastBadgesSignature = ''
         this.detectedCount = 0
@@ -250,87 +243,89 @@ export class LiveAugmentOverlayController extends EventEmitter {
       return
     }
 
-    const wasInactive = !this.gameActive
+    const prevRect = this.currentGameRect
+    const rectChanged =
+      !prevRect ||
+      !evt.gameRect ||
+      prevRect.x !== evt.gameRect.x ||
+      prevRect.y !== evt.gameRect.y ||
+      prevRect.w !== evt.gameRect.w ||
+      prevRect.h !== evt.gameRect.h
+
     this.gameActive = true
     if (evt.gameRect) {
       this.currentGameRect = evt.gameRect
-    }
-
-    if (wasInactive) {
-      this.lastFingerprint = ''
-      this.forceNextCapture = true
-      void this.captureTick()
+      void this.streamCapturer.ensureStream(evt.gameRect, rectChanged && prevRect !== null)
     }
   }
 
-  private async captureTick(): Promise<void> {
-    if (!this.enabled || !this.gameActive || !this.currentGameRect) return
-    if (!this.ocrWorker.isRunning() || this.captureInFlight) return
+  private handleStreamFrame(frame: StreamFrameEvent): void {
+    if (!this.enabled || !this.gameActive) return
     if (!this.activeGuide || this.activeGuide.augments.length === 0) return
 
-    // Avoid piling up frames while WinRT OCR is still processing the previous one
-    if (this.ocrWorker.isBusy() && Date.now() - this.lastSubmitAt < 2500) {
+    if (this.ocrInFlight) {
+      // Always keep only the freshest frame while RapidOCR finishes the current one
+      this.queuedFrame = frame
       return
     }
 
-    this.captureInFlight = true
-    try {
-      const frame = await captureGameCardBand(this.currentGameRect, this.preferWindowCapture)
-      if (!frame || frame.isBlank) {
-        if (frame?.isBlank) {
-          appendOverlayDebugLog(
-            `CAPTURE_BLANK src=${frame.sourceKind} maxCh=${frame.maxCh} ms=${frame.captureMs}`
-          )
-        }
-        return
-      }
+    void this.processFrame(frame)
+  }
 
-      if (this.lastCaptureSource !== frame.sourceKind) {
-        this.lastCaptureSource = frame.sourceKind
+  private async processFrame(frame: StreamFrameEvent): Promise<void> {
+    this.ocrInFlight = true
+    try {
+      const { ms, chunks } = await this.rapidOcr.recognizeBase64(
+        frame.base64,
+        frame.width,
+        frame.height,
+        RAPID_CARD_BAND
+      )
+
+      if (!this.loggedFirstFrame) {
+        this.loggedFirstFrame = true
         appendOverlayDebugLog(
-          `CAPTURE_SRC=${frame.sourceKind} size=${frame.cropW}x${frame.cropH} captureMs=${frame.captureMs} maxCh=${frame.maxCh}`
+          `FIRST_RAPIDOCR src=${frame.sourceKind} size=${frame.width}x${frame.height} captureMs=${frame.captureMs} ocrMs=${ms} chunks=${chunks.length}`
         )
       }
-      this.lastCaptureMs = frame.captureMs
-      this.ticksSinceSubmit += 1
 
-      const shouldSubmit =
-        this.forceNextCapture ||
-        frame.fingerprint !== this.lastFingerprint ||
-        this.ticksSinceSubmit >= 8
-
-      if (shouldSubmit) {
-        this.forceNextCapture = false
-        this.lastFingerprint = frame.fingerprint
-        this.ticksSinceSubmit = 0
-        this.lastSubmitAt = Date.now()
-        this.ocrWorker.submitPngFrame(frame.pngBuffer)
+      if (this.gameActive) {
+        this.applyOcrChunks(ms + frame.captureMs, ms, frame.sourceKind, chunks)
       }
+    } catch (err) {
+      appendOverlayDebugLog(
+        `RAPIDOCR_ERR ${err instanceof Error ? err.message : String(err)}`
+      )
     } finally {
-      this.captureInFlight = false
+      this.ocrInFlight = false
+      if (this.queuedFrame && this.gameActive) {
+        const next = this.queuedFrame
+        this.queuedFrame = null
+        void this.processFrame(next)
+      }
     }
   }
 
-  private handleOcrResult(evt: WorkerOcrEvent): void {
-    if (!this.gameActive) return
-    this.lastScanMs = evt.ms + this.lastCaptureMs
+  private applyOcrChunks(
+    totalMs: number,
+    ocrMs: number,
+    sourceKind: string,
+    chunks: OcrChunk[]
+  ): void {
+    this.lastScanMs = totalMs
     if (!this.activeGuide || this.activeGuide.augments.length === 0) return
 
-    // If current capture source yields consecutive 0-chunk frames while overlay is shown,
-    // toggle between WGC Window capture and DXGI Screen capture automatically.
-    if (evt.chunks.length === 0) {
+    if (chunks.length === 0) {
       this.zeroChunkStreak += 1
-      if (this.zeroChunkStreak === 2 && this.lastBadgesSignature !== '') {
-        this.preferWindowCapture = !this.preferWindowCapture
-        appendOverlayDebugLog(
-          `CAPTURE_FAILOVER -> preferWindow=${this.preferWindowCapture} (0 chunks on ${this.lastCaptureSource})`
-        )
+      if (this.zeroChunkStreak === 3 && this.lastBadgesSignature !== '') {
+        appendOverlayDebugLog(`STREAM_FAILOVER (3 zero-chunk frames on ${sourceKind})`)
+        this.streamCapturer.flipSource()
       }
     } else {
       this.zeroChunkStreak = 0
     }
 
-    const badges = matchChunksToCardBadges(evt.chunks, this.activeGuide.augments)
+    const badges = matchChunksToCardBadges(chunks, this.activeGuide.augments)
 
     if (badges.length >= 2) {
       this.emptyStreak = 0
@@ -367,11 +362,11 @@ export class LiveAugmentOverlayController extends EventEmitter {
       return
     }
 
-    // Wait 4 consecutive empty frames (~1.0s) before hiding so reroll flip animations never flicker
+    // Wait 4 consecutive empty frames (~700ms) before hiding so reroll flip animations never flicker
     this.emptyStreak += 1
     if (this.emptyStreak >= 4 && this.lastBadgesSignature !== '') {
       appendOverlayDebugLog(
-        `OCR_EMPTY_STREAK src=${this.lastCaptureSource} ocrMs=${evt.ms} chunks=${evt.chunks.length} matched=${badges.length} sample="${evt.chunks
+        `OCR_EMPTY_STREAK src=${sourceKind} ocrMs=${ocrMs} chunks=${chunks.length} matched=${badges.length} sample="${chunks
           .slice(0, 6)
           .map((c) => c.text)
           .join('|')}"`

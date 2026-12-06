@@ -33,6 +33,9 @@ jobs:
       - name: Typecheck
         run: pnpm run typecheck
 
+      - name: Prepare RapidOCR PP-OCRv4 Engine
+        run: pnpm run prepare:ocr
+
       - name: Build Windows Installer and Portable EXE
         run: pnpm run dist:win
         env:
