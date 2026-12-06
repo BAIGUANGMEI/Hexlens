@@ -17,6 +17,7 @@ export interface AppSettings {
   autoSwitchChampSelect: boolean
   minimizeToTray: boolean
   globalShortcut: string
+  overlayShortcut: string
   density: UiDensity
   windowBounds?: WindowBounds
 }
@@ -339,4 +340,61 @@ export interface UpdateState {
   downloadedFilePath: string | null
   error: string | null
   checkedAt: number | null
+}
+
+export type AugmentAdvisorMode = 'hex-aram' | 'arena'
+
+export type AugmentTierGrade = 'S' | 'A' | 'B' | 'C' | 'D'
+
+export interface ChampionAugmentRating {
+  augmentId: number
+  name: string
+  description: string
+  rarity: AugmentRarity
+  iconUrl: string
+  tierNum: 1 | 2 | 3 | 4 | 5
+  grade: AugmentTierGrade
+  gradeLabel: string
+  avgPlacement?: number
+  top4Rate?: number
+  top1Rate?: number
+  pickRate?: number
+  sampleGames?: number
+  personalGames?: number
+  personalWinRate?: number
+}
+
+export interface ChampionAugmentGuide {
+  championId: number
+  championName: string
+  championIconUrl: string
+  mode: AugmentAdvisorMode
+  patch: string
+  updatedDate: string
+  championTier: number | null
+  augments: ChampionAugmentRating[]
+  source: 'remote' | 'fallback'
+}
+
+export interface DetectedAugmentSlot {
+  slot: 'left' | 'center' | 'right'
+  slotLabel: string
+  rawText: string
+  confidence: number
+  rating: ChampionAugmentRating | null
+  isBest: boolean
+}
+
+export interface OverlayScanResult {
+  championId: number | null
+  championName: string
+  championIconUrl: string
+  mode: AugmentAdvisorMode
+  patch: string
+  scannedAt: number
+  slots: DetectedAugmentSlot[]
+  rawLines: string[]
+  topRecommended: ChampionAugmentRating[]
+  allRatings: ChampionAugmentRating[]
+  error: string | null
 }

@@ -50,6 +50,13 @@ const SHORTCUT_OPTIONS = [
   { value: '', label: '禁用快捷键' }
 ]
 
+const OVERLAY_SHORTCUT_OPTIONS = [
+  { value: 'Alt+A', label: 'Alt + A' },
+  { value: 'Alt+S', label: 'Alt + S' },
+  { value: 'F9', label: 'F9' },
+  { value: '', label: '禁用快捷键' }
+]
+
 export const SettingsPage: React.FC<SettingsPageProps> = ({
   status,
   settings,
@@ -224,6 +231,26 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             className="h-8 px-2.5 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-800 focus:outline-none focus:border-blue-500"
           >
             {SHORTCUT_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div className="p-4 flex items-center justify-between gap-4">
+          <div>
+            <div className="text-sm font-semibold text-slate-900">海克斯选卡识别悬浮窗快捷键</div>
+            <div className="text-xs text-slate-500 mt-0.5">
+              游戏内弹出 3 张海克斯选卡时按下，自动识别并提示每张卡对当前英雄的 S~D 强度。
+            </div>
+          </div>
+          <select
+            value={settings.overlayShortcut}
+            onChange={(e) => void onUpdateSettings({ overlayShortcut: e.target.value })}
+            className="h-8 px-2.5 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-800 focus:outline-none focus:border-blue-500"
+          >
+            {OVERLAY_SHORTCUT_OPTIONS.map((opt) => (
               <option key={opt.value} value={opt.value}>
                 {opt.label}
               </option>

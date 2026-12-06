@@ -18,6 +18,7 @@ import { UpdateModal } from './components/UpdateModal'
 import { OverviewPage } from './pages/OverviewPage'
 import { SearchPage } from './pages/SearchPage'
 import { ChampSelectPage } from './pages/ChampSelectPage'
+import { AugmentAdvisorPage } from './pages/AugmentAdvisorPage'
 import { AnalyticsPage } from './pages/AnalyticsPage'
 import { SettingsPage } from './pages/SettingsPage'
 
@@ -34,6 +35,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   autoSwitchChampSelect: true,
   minimizeToTray: true,
   globalShortcut: 'Alt+H',
+  overlayShortcut: 'Alt+A',
   density: 'comfortable'
 }
 
@@ -373,6 +375,10 @@ export const App: React.FC = () => {
                 onRefresh={() => void refreshLiveSession()}
                 onInspectPlayer={(riotId) => void executeSearch(riotId)}
               />
+            )}
+
+            {activeTab === 'augments' && (
+              <AugmentAdvisorPage metadata={metadata} settings={settings} />
             )}
 
             {activeTab === 'analytics' && (

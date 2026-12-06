@@ -1,12 +1,15 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import type {
   AppSettings,
+  AugmentAdvisorMode,
+  ChampionAugmentGuide,
   ChampionDrilldown,
   LcuConnectionState,
   LiveSessionSnapshot,
   LocalAnalyticsSnapshot,
   MatchPageResult,
   MatchSummary,
+  OverlayScanResult,
   PlayerSearchResult,
   QueueFilter,
   RecentSearchItem,
@@ -132,6 +135,43 @@ const hexlensApi = {
         callback(state)
       ipcRenderer.on('event:update-state', listener)
       return () => ipcRenderer.removeListener('event:update-state', listener)
+    }
+  },
+  augment: {
+    detectActive: (): Promise<{
+      championId: number | null
+      championName: string
+      mode: AugmentAdvisorMode
+      source: string
+    }> => ipcRenderer.invoke('augment:detectActive'),
+    getGuide: (
+      championId: number,
+      mode: AugmentAdvisorMode = 'hex-aram',
+      forceRefresh = false
+    ): Promise<ChampionAugmentGuide> =>
+      ipcRenderer.invoke('augment:getGuide', championId, mode, forceRefresh),
+    scanOverlay: (
+      overrideChampionId?: number | null,
+      overrideMode?: AugmentAdvisorMode
+    ): Promise<OverlayScanResult> =>
+      ipcRenderer.invoke('augment:scanOverlay', overrideChampionId, overrideMode)
+  },
+  overlay: {
+    hide: (): Promise<void> => ipcRenderer.invoke('overlay:hide'),
+    rescan: (): Promise<OverlayScanResult> => ipcRenderer.invoke('overlay:rescan'),
+    getLastResult: (): Promise<OverlayScanResult | null> =>
+      ipcRenderer.invoke('overlay:getLastResult'),
+    onData: (callback: (data: OverlayScanResult) => void): (() => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, data: OverlayScanResult): void =>
+        callback(data)
+      ipcRenderer.on('event:overlay-data', listener)
+      return () => ipcRenderer.removeListener('event:overlay-data', listener)
+    },
+    onScanning: (callback: (scanning: boolean) => void): (() => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, scanning: boolean): void =>
+        callback(scanning)
+      ipcRenderer.on('event:overlay-scanning', listener)
+      return () => ipcRenderer.removeListener('event:overlay-scanning', listener)
     }
   }
 }

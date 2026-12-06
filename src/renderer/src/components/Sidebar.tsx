@@ -1,7 +1,7 @@
 import React from 'react'
-import { LayoutDashboard, Search, Swords, BarChart3, Settings } from 'lucide-react'
+import { LayoutDashboard, Search, Swords, Sparkles, BarChart3, Settings } from 'lucide-react'
 
-export type NavTab = 'overview' | 'search' | 'champ-select' | 'analytics' | 'settings'
+export type NavTab = 'overview' | 'search' | 'champ-select' | 'augments' | 'analytics' | 'settings'
 
 interface SidebarProps {
   activeTab: NavTab
@@ -17,6 +17,7 @@ const NAV_ITEMS: Array<{
   { id: 'overview', label: '我的总览', icon: LayoutDashboard },
   { id: 'search', label: '战绩搜索', icon: Search },
   { id: 'champ-select', label: '选人助手', icon: Swords },
+  { id: 'augments', label: '海克斯强度', icon: Sparkles },
   { id: 'analytics', label: '本地统计', icon: BarChart3 },
   { id: 'settings', label: '设置', icon: Settings }
 ]

@@ -7,6 +7,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   autoSwitchChampSelect: true,
   minimizeToTray: true,
   globalShortcut: 'Alt+H',
+  overlayShortcut: 'Alt+A',
   density: 'comfortable'
 }
 

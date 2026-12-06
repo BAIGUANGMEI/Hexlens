@@ -332,41 +332,64 @@ export class MetadataManager {
 
   private async fetchCommunityDragonAugments(): Promise<Record<number, AugmentMeta>> {
     const result: Record<number, AugmentMeta> = {}
+    const descByName = new Map<string, string>()
 
-    const endpoints = [
-      `${CDRAGON_BASE}/plugins/rcp-be-lol-game-data/global/zh_cn/v1/cherry-augments.json`,
-      `${CDRAGON_BASE}/plugins/rcp-be-lol-game-data/global/zh_cn/v1/kiwi-augments.json`,
-      `${CDRAGON_BASE}/cdragon/arena/zh_cn.json`
-    ]
-
-    for (const url of endpoints) {
-      try {
-        const raw = await fetchJson<unknown>(url, 10000)
-        const list: Array<Record<string, unknown>> = Array.isArray(raw)
-          ? (raw as Array<Record<string, unknown>>)
-          : Array.isArray((raw as { augments?: unknown })?.augments)
-            ? ((raw as { augments: Array<Record<string, unknown>> }).augments ?? [])
-            : []
-
-        for (const entry of list) {
-          const id = Number(entry.id)
-          if (!Number.isFinite(id) || id <= 0) continue
-          const name = String(entry.nameTRA || entry.name || `海克斯符文 #${id}`)
-          const desc = stripHtml(String(entry.desc || entry.description || entry.tooltip || ''))
-          const iconRaw = String(
-            entry.augmentSmallIconPath || entry.iconSmall || entry.iconLarge || ''
-          )
+    // 1. Fetch Arena bundle first to harvest rich Chinese descriptions by name & id
+    try {
+      const arenaRaw = await fetchJson<{ augments?: Array<Record<string, unknown>> }>(
+        `${CDRAGON_BASE}/cdragon/arena/zh_cn.json`,
+        12000
+      )
+      for (const entry of arenaRaw.augments ?? []) {
+        const id = Number(entry.id)
+        const name = String(entry.name || entry.nameTRA || '').trim()
+        const desc = stripHtml(String(entry.desc || entry.description || entry.tooltip || ''))
+        if (name && desc) {
+          descByName.set(name, desc)
+        }
+        if (Number.isFinite(id) && id > 0) {
+          const iconRaw = String(entry.iconSmall || entry.iconLarge || '')
           result[id] = {
             id,
-            name,
-            description: desc || name,
+            name: name || `海克斯符文 #${id}`,
+            description: desc || name || `海克斯符文 #${id}`,
             rarity: parseRarity(entry.rarity),
             iconUrl: resolveCDragonIcon(iconRaw)
           }
         }
-      } catch {
-        // tolerate optional endpoints failing
       }
+    } catch {
+      // non-fatal
+    }
+
+    // 2. Fetch cherry-augments.json (contains all 600 ARAM Mayhem + Arena augments)
+    try {
+      const cherryRaw = await fetchJson<Array<Record<string, unknown>>>(
+        `${CDRAGON_BASE}/plugins/rcp-be-lol-game-data/global/zh_cn/v1/cherry-augments.json`,
+        12000
+      )
+      for (const entry of cherryRaw ?? []) {
+        const id = Number(entry.id)
+        if (!Number.isFinite(id) || id <= 0) continue
+        const name = String(entry.nameTRA || entry.simpleNameTRA || entry.name || `海克斯符文 #${id}`).trim()
+        const rawDesc = stripHtml(
+          String(entry.summaryDescription || entry.desc || entry.description || '')
+        )
+        const existing = result[id]
+        const desc = rawDesc || existing?.description || descByName.get(name) || name
+        const iconRaw = String(
+          entry.augmentSmallIconPath || entry.augmentLargeIconPath || entry.iconSmall || ''
+        )
+        result[id] = {
+          id,
+          name,
+          description: desc,
+          rarity: parseRarity(entry.rarity),
+          iconUrl: resolveCDragonIcon(iconRaw) || existing?.iconUrl || ''
+        }
+      }
+    } catch {
+      // non-fatal
     }
 
     return result

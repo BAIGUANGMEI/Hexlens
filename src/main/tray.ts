@@ -59,27 +59,37 @@ export class TrayManager {
   constructor(
     private readonly callbacks: {
       onToggleWindow: () => void
+      onScanOverlay: () => void
       onToggleAutoAccept: (enabled: boolean) => void
       onQuit: () => void
     }
   ) {}
 
-  public init(autoAccept: boolean, shortcutLabel: string): void {
+  public init(autoAccept: boolean, shortcutLabel: string, overlayShortcutLabel = 'Alt+A'): void {
     if (this.tray) return
     const icon = createAppNativeIcon()
     this.tray = new Tray(icon)
     this.tray.setToolTip('HexLens · 英雄联盟战绩查询')
     this.tray.on('click', () => this.callbacks.onToggleWindow())
-    this.updateMenu(autoAccept, shortcutLabel)
+    this.updateMenu(autoAccept, shortcutLabel, overlayShortcutLabel)
   }
 
-  public updateMenu(autoAccept: boolean, shortcutLabel: string): void {
+  public updateMenu(
+    autoAccept: boolean,
+    shortcutLabel: string,
+    overlayShortcutLabel = 'Alt+A'
+  ): void {
     if (!this.tray) return
     const shortcutHint = shortcutLabel ? ` (${shortcutLabel})` : ''
+    const overlayHint = overlayShortcutLabel ? ` (${overlayShortcutLabel})` : ''
     const menu = Menu.buildFromTemplate([
       {
         label: `显示 / 隐藏 HexLens${shortcutHint}`,
         click: () => this.callbacks.onToggleWindow()
+      },
+      {
+        label: `海克斯选卡强度识别${overlayHint}`,
+        click: () => this.callbacks.onScanOverlay()
       },
       {
         label: '自动接受对局',
