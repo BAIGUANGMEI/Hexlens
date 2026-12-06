@@ -25,6 +25,28 @@ const QUEUE_MAP: Record<number, QueueClassification> = {
   890: { name: '一般人机', category: 'other' }
 }
 
+export function isCustomOrPracticeMatch(input: {
+  queueId?: number
+  gameType?: string
+  gameMode?: string
+  queueName?: string
+}): boolean {
+  const qid = Number(input.queueId ?? 0)
+  const typeUpper = String(input.gameType ?? '').toUpperCase()
+  const modeUpper = String(input.gameMode ?? '').toUpperCase()
+  if (qid === 0) return true
+  if (typeUpper === 'CUSTOM_GAME' || typeUpper === 'TUTORIAL_GAME') return true
+  if (
+    modeUpper === 'PRACTICETOOL' ||
+    modeUpper === 'TUTORIAL' ||
+    modeUpper.startsWith('TUTORIAL_')
+  ) {
+    return true
+  }
+  if (input.queueName && input.queueName.includes('自定义')) return true
+  return false
+}
+
 export function classifyQueue(
   queueId: number,
   gameMode = '',

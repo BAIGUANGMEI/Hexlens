@@ -1,7 +1,7 @@
 import fs from 'fs'
 import path from 'path'
 import initSqlJs, { type Database } from 'sql.js'
-import { QUEUE_CATEGORY_LABELS } from '@shared/queues'
+import { QUEUE_CATEGORY_LABELS, isCustomOrPracticeMatch } from '@shared/queues'
 import { enrichMatchParticipants } from '@shared/scoring'
 import type {
   ChampionDrilldown,
@@ -170,6 +170,23 @@ export class LocalDatabase {
     db.run(`
       CREATE INDEX IF NOT EXISTS idx_mp_game_team
         ON match_participants (game_id, team_id);
+    `)
+
+    // Purge any previously cached custom / practice tool / tutorial matches
+    db.run(`
+      DELETE FROM match_participants
+      WHERE game_id IN (
+        SELECT game_id FROM matches
+        WHERE queue_id = 0
+           OR upper(game_mode) = 'PRACTICETOOL'
+           OR upper(game_mode) LIKE 'TUTORIAL%'
+           OR queue_name LIKE '%自定义%'
+      );
+      DELETE FROM matches
+      WHERE queue_id = 0
+         OR upper(game_mode) = 'PRACTICETOOL'
+         OR upper(game_mode) LIKE 'TUTORIAL%'
+         OR queue_name LIKE '%自定义%';
     `)
 
     if (addedCols) {
@@ -414,6 +431,7 @@ export class LocalDatabase {
   }
 
   public saveMatch(match: MatchSummary): void {
+    if (isCustomOrPracticeMatch(match)) return
     const db = this.ensureDb()
     const now = Date.now()
     const enriched = hydrateMatch({ ...match })

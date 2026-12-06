@@ -1,4 +1,4 @@
-import { classifyQueue } from '@shared/queues'
+import { classifyQueue, isCustomOrPracticeMatch } from '@shared/queues'
 import { detectPremadeGroups, enrichMatchParticipants } from '@shared/scoring'
 import type {
   LivePlayerAnalysis,
@@ -60,6 +60,7 @@ interface RawParticipantIdentity {
 interface RawGame {
   gameId?: number
   queueId?: number
+  gameType?: string
   gameMode?: string
   gameCreation?: number
   gameDuration?: number
@@ -375,6 +376,7 @@ export class LcuService {
     const summaries: MatchSummary[] = []
 
     for (const rawGame of rawGames) {
+      if (isCustomOrPracticeMatch(rawGame)) continue
       const gameId = asNumber(rawGame.gameId)
       if (!gameId) continue
 
@@ -445,6 +447,7 @@ export class LcuService {
       if (rawGames.length === 0) break
 
       for (const rawGame of rawGames) {
+        if (isCustomOrPracticeMatch(rawGame)) continue
         const gameId = asNumber(rawGame.gameId)
         if (!gameId) continue
         totalFetched += 1
