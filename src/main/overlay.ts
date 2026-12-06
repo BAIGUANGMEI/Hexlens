@@ -2,11 +2,14 @@ import { BrowserWindow, screen } from 'electron'
 import fs from 'fs'
 import path from 'path'
 import type { OverlayHudPayload } from '@shared/types'
-import { getOverlayStateFilePath, type GameScreenRect } from './augments/screenOcr'
+import {
+  appendOverlayDebugLog,
+  getOverlayStateFilePath,
+  type GameScreenRect
+} from './augments/screenOcr'
 
 export class OverlayWindowManager {
   private win: BrowserWindow | null = null
-  private keepAliveTimer: NodeJS.Timeout | null = null
   private lastBoundsKey = ''
   private overlayStateFile = getOverlayStateFilePath()
   private lastPayload: OverlayHudPayload = {
@@ -36,29 +39,6 @@ export class OverlayWindowManager {
       fs.writeFileSync(this.overlayStateFile, value, 'utf-8')
     } catch {
       // ignore
-    }
-  }
-
-  private startKeepAlive(): void {
-    if (this.keepAliveTimer) return
-    this.keepAliveTimer = setInterval(() => {
-      if (!this.win || this.win.isDestroyed() || !this.lastPayload.visible) {
-        this.stopKeepAlive()
-        return
-      }
-      try {
-        this.win.setAlwaysOnTop(true, 'screen-saver', 1)
-        this.win.moveTop()
-      } catch {
-        // ignore
-      }
-    }, 400)
-  }
-
-  private stopKeepAlive(): void {
-    if (this.keepAliveTimer) {
-      clearInterval(this.keepAliveTimer)
-      this.keepAliveTimer = null
     }
   }
 
@@ -108,7 +88,6 @@ export class OverlayWindowManager {
     }
 
     this.win.on('closed', () => {
-      this.stopKeepAlive()
       this.writeOverlayHwndState(false)
       this.lastBoundsKey = ''
       this.win = null
@@ -143,6 +122,7 @@ export class OverlayWindowManager {
     if (key === this.lastBoundsKey) return
     this.lastBoundsKey = key
     this.win.setBounds(target)
+    appendOverlayDebugLog(`SYNC_BOUNDS dip=${key}`)
   }
 
   public getLastPayload(): OverlayHudPayload {
@@ -166,13 +146,15 @@ export class OverlayWindowManager {
       if (win.isDestroyed()) return
       win.webContents.send('event:overlay-hud', this.lastPayload)
       if (this.lastPayload.visible && this.lastPayload.badges.length > 0) {
+        // Publish HWND before showing so the 100ms Win32 pinner tracks it immediately
+        this.writeOverlayHwndState(true)
         if (!win.isVisible()) {
           win.showInactive()
+          win.setAlwaysOnTop(true, 'screen-saver', 1)
+          appendOverlayDebugLog(
+            `SHOW_OVERLAY hwnd=${this.getNativeHwndString()} badges=${this.lastPayload.badges.map((b) => `${b.name}(${b.grade})`).join(',')}`
+          )
         }
-        win.setAlwaysOnTop(true, 'screen-saver', 1)
-        win.moveTop()
-        this.writeOverlayHwndState(true)
-        this.startKeepAlive()
       }
     }
 
@@ -183,8 +165,8 @@ export class OverlayWindowManager {
     }
   }
 
-  public hide(): void {
-    this.stopKeepAlive()
+  public hide(reason?: string): void {
+    const wasVisible = this.lastPayload.visible
     this.writeOverlayHwndState(false)
     this.lastPayload = {
       ...this.lastPayload,
@@ -197,10 +179,12 @@ export class OverlayWindowManager {
         this.win.hide()
       }
     }
+    if (wasVisible) {
+      appendOverlayDebugLog(`HIDE_OVERLAY reason=${reason ?? 'unspecified'}`)
+    }
   }
 
   public destroy(): void {
-    this.stopKeepAlive()
     this.writeOverlayHwndState(false)
     try {
       if (fs.existsSync(this.overlayStateFile)) fs.unlinkSync(this.overlayStateFile)

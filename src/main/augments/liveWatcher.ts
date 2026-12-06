@@ -10,6 +10,7 @@ import type { AugmentAdvisorService } from './advisor'
 import type { OverlayWindowManager } from '../overlay'
 import { detectActiveChampion } from '../lcu/liveClient'
 import {
+  appendOverlayDebugLog,
   matchChunksToCardBadges,
   PersistentOcrWatcher,
   type WorkerFrameEvent
@@ -196,7 +197,7 @@ export class LiveAugmentOverlayController extends EventEmitter {
       if (this.lastBadgesSignature !== '' || this.detectedCount > 0) {
         this.lastBadgesSignature = ''
         this.detectedCount = 0
-        this.overlay.hide()
+        this.overlay.hide(`inactive:${frame.inactiveReason ?? 'unknown'}`)
         this.emitStatus()
       }
       return
@@ -251,12 +252,18 @@ export class LiveAugmentOverlayController extends EventEmitter {
       return
     }
 
-    // Wait 2 consecutive empty frames (~400ms) before hiding so reroll flip animations don't flicker
+    // Wait 4 consecutive empty frames (~800ms) before hiding so hover glow / reroll animations don't flicker
     this.emptyStreak += 1
-    if (this.emptyStreak >= 2 && this.lastBadgesSignature !== '') {
+    if (this.emptyStreak >= 4 && this.lastBadgesSignature !== '') {
+      appendOverlayDebugLog(
+        `OCR_EMPTY_STREAK chunks=${frame.chunks.length} matched=${badges.length} sample="${frame.chunks
+          .slice(0, 6)
+          .map((c) => c.text)
+          .join('|')}"`
+      )
       this.lastBadgesSignature = ''
       this.detectedCount = 0
-      this.overlay.hide()
+      this.overlay.hide('ocr_empty_streak')
       this.emitStatus()
     }
   }
