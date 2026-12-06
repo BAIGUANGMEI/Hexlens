@@ -1,0 +1,547 @@
+import { app, BrowserWindow, globalShortcut, ipcMain, screen, shell } from 'electron'
+import path from 'path'
+import { LcuConnector } from './lcu/connector'
+import { LcuService } from './lcu/service'
+import { MetadataManager } from './assets/metadata'
+import { LocalDatabase } from './db/store'
+import { SettingsStore } from './config/settings'
+import { createAppNativeIcon, TrayManager } from './tray'
+import { GitHubUpdater } from './updater/githubUpdater'
+import type {
+  AppSettings,
+  ChampionDrilldown,
+  LcuConnectionState,
+  LiveSessionSnapshot,
+  LocalAnalyticsSnapshot,
+  MatchSummary,
+  PlayerSearchResult,
+  QueueFilter
+} from '@shared/types'
+
+let mainWindow: BrowserWindow | null = null
+let connector: LcuConnector
+let db: LocalDatabase
+let lcuService: LcuService
+let metadataManager: MetadataManager
+let settingsStore: SettingsStore
+let trayManager: TrayManager
+let updater: GitHubUpdater
+
+let lastTrackedPuuid: string | null = null
+let isQuitting = false
+let lastAutoAcceptAt = 0
+let endOfGameSyncTimer: NodeJS.Timeout | null = null
+let registeredShortcut: string | null = null
+
+function getConnectionState(): LcuConnectionState {
+  return connector.getStatus()
+}
+
+function sendToRenderer(channel: string, ...args: unknown[]): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send(channel, ...args)
+  }
+}
+
+function pushStatusToRenderer(): void {
+  sendToRenderer('event:lcu-status', getConnectionState())
+}
+
+function showOrFocusWindow(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return
+  if (mainWindow.isMinimized()) mainWindow.restore()
+  mainWindow.show()
+  mainWindow.focus()
+}
+
+function toggleWindowVisibility(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return
+  if (mainWindow.isVisible() && mainWindow.isFocused()) {
+    mainWindow.hide()
+  } else {
+    showOrFocusWindow()
+  }
+}
+
+function applyGlobalShortcut(accelerator: string): void {
+  if (registeredShortcut) {
+    try {
+      globalShortcut.unregister(registeredShortcut)
+    } catch {
+      // ignore
+    }
+    registeredShortcut = null
+  }
+  const cleaned = accelerator.trim()
+  if (!cleaned) return
+  try {
+    const ok = globalShortcut.register(cleaned, () => {
+      toggleWindowVisibility()
+    })
+    if (ok) {
+      registeredShortcut = cleaned
+    }
+  } catch {
+    // ignore invalid accelerator
+  }
+}
+
+function resolveInitialBounds(): {
+  width: number
+  height: number
+  x?: number
+  y?: number
+  isMaximized?: boolean
+} {
+  const saved = settingsStore.get().windowBounds
+  if (!saved || saved.width < 900 || saved.height < 600) {
+    return { width: 1280, height: 820 }
+  }
+
+  if (saved.x !== undefined && saved.y !== undefined) {
+    const display = screen.getDisplayMatching({
+      x: saved.x,
+      y: saved.y,
+      width: saved.width,
+      height: saved.height
+    })
+    const area = display.workArea
+    const inside =
+      saved.x < area.x + area.width - 80 &&
+      saved.x + saved.width > area.x + 80 &&
+      saved.y < area.y + area.height - 60 &&
+      saved.y + saved.height > area.y + 40
+    if (inside) {
+      return saved
+    }
+  }
+  return { width: saved.width, height: saved.height, isMaximized: saved.isMaximized }
+}
+
+function createWindow(): void {
+  const initial = resolveInitialBounds()
+
+  mainWindow = new BrowserWindow({
+    width: initial.width,
+    height: initial.height,
+    x: initial.x,
+    y: initial.y,
+    minWidth: 1020,
+    minHeight: 660,
+    frame: false,
+    show: false,
+    icon: createAppNativeIcon(),
+    backgroundColor: '#F6F7F9',
+    title: 'HexLens · 英雄联盟战绩查询',
+    webPreferences: {
+      preload: path.join(__dirname, '../preload/index.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false
+    }
+  })
+
+  if (initial.isMaximized) {
+    mainWindow.maximize()
+  }
+
+  const revealWindow = (): void => {
+    showOrFocusWindow()
+  }
+
+  mainWindow.once('ready-to-show', revealWindow)
+  mainWindow.webContents.on('did-finish-load', revealWindow)
+
+  let boundsTimer: NodeJS.Timeout | null = null
+  const scheduleBoundsSave = (): void => {
+    if (boundsTimer) clearTimeout(boundsTimer)
+    boundsTimer = setTimeout(() => {
+      if (!mainWindow || mainWindow.isDestroyed()) return
+      const isMaximized = mainWindow.isMaximized()
+      const b = isMaximized ? mainWindow.getNormalBounds() : mainWindow.getBounds()
+      settingsStore.saveWindowBounds({
+        width: b.width,
+        height: b.height,
+        x: b.x,
+        y: b.y,
+        isMaximized
+      })
+    }, 400)
+  }
+
+  mainWindow.on('resize', scheduleBoundsSave)
+  mainWindow.on('move', scheduleBoundsSave)
+  mainWindow.on('maximize', scheduleBoundsSave)
+  mainWindow.on('unmaximize', scheduleBoundsSave)
+
+  mainWindow.on('close', (event) => {
+    if (!isQuitting && settingsStore.get().minimizeToTray) {
+      event.preventDefault()
+      mainWindow?.hide()
+    }
+  })
+
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    void shell.openExternal(url)
+    return { action: 'deny' }
+  })
+
+  if (process.env.ELECTRON_RENDERER_URL) {
+    void mainWindow.loadURL(process.env.ELECTRON_RENDERER_URL)
+  } else {
+    void mainWindow.loadFile(path.join(__dirname, '../renderer/index.html'))
+  }
+
+  mainWindow.on('closed', () => {
+    mainWindow = null
+  })
+}
+
+async function handleAutoSyncAfterGame(): Promise<void> {
+  if (!connector.getStatus().connected) return
+  try {
+    const current = await lcuService.getCurrentSummoner()
+    lastTrackedPuuid = current.puuid
+    await lcuService.getMatchHistory(current.puuid, 10)
+    sendToRenderer('event:matches-synced')
+    sendToRenderer('event:toast', '对局结束，最新战绩已自动入库')
+  } catch {
+    // ignore transient end-of-game sync failures
+  }
+}
+
+function registerIpcHandlers(): void {
+  ipcMain.handle('window:minimize', () => {
+    mainWindow?.minimize()
+  })
+
+  ipcMain.handle('window:maximize', () => {
+    if (!mainWindow) return false
+    if (mainWindow.isMaximized()) {
+      mainWindow.unmaximize()
+      return false
+    }
+    mainWindow.maximize()
+    return true
+  })
+
+  ipcMain.handle('window:close', () => {
+    if (settingsStore.get().minimizeToTray) {
+      mainWindow?.hide()
+    } else {
+      isQuitting = true
+      mainWindow?.close()
+    }
+  })
+
+  ipcMain.handle('window:quit', () => {
+    isQuitting = true
+    app.quit()
+  })
+
+  ipcMain.handle('window:isMaximized', () => {
+    return mainWindow?.isMaximized() ?? false
+  })
+
+  ipcMain.handle('settings:get', () => settingsStore.get())
+
+  ipcMain.handle('settings:update', (_event, patch: Partial<AppSettings>) => {
+    const updated = settingsStore.update(patch)
+    if (patch.globalShortcut !== undefined) {
+      applyGlobalShortcut(updated.globalShortcut)
+    }
+    trayManager.updateMenu(updated.autoAccept, updated.globalShortcut)
+    sendToRenderer('event:settings-updated', updated)
+    return updated
+  })
+
+  ipcMain.handle('app:getStatus', () => getConnectionState())
+
+  ipcMain.handle('app:reconnectLcu', async () => {
+    await connector.forceReconnect()
+    pushStatusToRenderer()
+    return getConnectionState()
+  })
+
+  ipcMain.handle('metadata:get', () => metadataManager.getBundle())
+
+  ipcMain.handle('metadata:refresh', async () => {
+    return metadataManager.refresh(true)
+  })
+
+  ipcMain.handle('summoner:getCurrent', async (): Promise<PlayerSearchResult | null> => {
+    if (!connector.getStatus().connected) {
+      const recent = db.getRecentSearches(1)
+      if (recent.length > 0) {
+        const cachedSummoner = db.getSummonerByPuuid(recent[0].puuid)
+        if (cachedSummoner) {
+          lastTrackedPuuid = cachedSummoner.puuid
+          return {
+            summoner: cachedSummoner,
+            matches: db.getCachedMatchesForPuuid(cachedSummoner.puuid, 20),
+            fromCache: true
+          }
+        }
+      }
+      return null
+    }
+
+    const summoner = await lcuService.getCurrentSummoner()
+    lastTrackedPuuid = summoner.puuid
+    let matches: MatchSummary[] = []
+    let fromCache = false
+    try {
+      matches = await lcuService.getMatchHistory(summoner.puuid, 20)
+    } catch {
+      matches = db.getCachedMatchesForPuuid(summoner.puuid, 20)
+      fromCache = true
+    }
+    return { summoner, matches, fromCache }
+  })
+
+  ipcMain.handle(
+    'summoner:search',
+    async (_event, query: string): Promise<PlayerSearchResult> => {
+      const cleaned = query.trim().replace(/＃/g, '#').replace(/\s+#\s*/g, '#')
+      if (!cleaned) {
+        throw new Error('请输入「游戏名#标签」进行搜索')
+      }
+
+      if (connector.getStatus().connected) {
+        const summoner = await lcuService.lookupSummoner(cleaned)
+        let matches: MatchSummary[] = []
+        let fromCache = false
+        try {
+          matches = await lcuService.getMatchHistory(summoner.puuid, 20)
+        } catch {
+          matches = db.getCachedMatchesForPuuid(summoner.puuid, 20)
+          fromCache = true
+        }
+        return { summoner, matches, fromCache }
+      }
+
+      const offline = db.findSummonerOffline(cleaned)
+      if (offline) {
+        return {
+          summoner: offline,
+          matches: db.getCachedMatchesForPuuid(offline.puuid, 20),
+          fromCache: true
+        }
+      }
+
+      throw new Error('未连接到英雄联盟客户端，且本地缓存中无该玩家记录，请先启动并登录游戏。')
+    }
+  )
+
+  ipcMain.handle('summoner:getRecentSearches', () => {
+    return db.getRecentSearches(12)
+  })
+
+  ipcMain.handle('summoner:suggest', (_event, prefix: string) => {
+    return db.getSearchSuggestions(prefix, lastTrackedPuuid, 8)
+  })
+
+  ipcMain.handle(
+    'match:getDetail',
+    async (_event, gameId: number, focusPuuid?: string): Promise<MatchSummary> => {
+      const cached = db.getMatchById(gameId, focusPuuid)
+      if (cached && cached.isDetailLoaded) {
+        return cached
+      }
+      return lcuService.getMatchDetail(gameId, focusPuuid)
+    }
+  )
+
+  ipcMain.handle('live:getSnapshot', async (): Promise<LiveSessionSnapshot> => {
+    if (!connector.getStatus().connected) {
+      return {
+        mode: 'idle',
+        gameflowPhase: 'None',
+        queueId: 0,
+        queueName: '未连接客户端',
+        allyTeam: [],
+        enemyTeam: [],
+        updatedAt: Date.now()
+      }
+    }
+    return lcuService.getLiveSessionSnapshot()
+  })
+
+  ipcMain.handle(
+    'analytics:get',
+    (_event, puuid: string | null, queueFilter: QueueFilter = 'all'): LocalAnalyticsSnapshot => {
+      return db.getLocalAnalytics(puuid ?? lastTrackedPuuid, queueFilter)
+    }
+  )
+
+  ipcMain.handle(
+    'analytics:championDrilldown',
+    (
+      _event,
+      puuid: string | null,
+      championId: number,
+      queueFilter: QueueFilter = 'all'
+    ): ChampionDrilldown => {
+      const target = puuid ?? lastTrackedPuuid ?? ''
+      return db.getChampionDrilldown(target, championId, queueFilter)
+    }
+  )
+
+  ipcMain.handle(
+    'analytics:syncCurrent',
+    async (_event, queueFilter: QueueFilter = 'all'): Promise<LocalAnalyticsSnapshot> => {
+      if (!connector.getStatus().connected) {
+        throw new Error('未连接到英雄联盟客户端，无法同步最新战绩')
+      }
+      const current = await lcuService.getCurrentSummoner()
+      lastTrackedPuuid = current.puuid
+      await lcuService.getMatchHistory(current.puuid, 40)
+      return db.getLocalAnalytics(current.puuid, queueFilter)
+    }
+  )
+
+  ipcMain.handle('db:clear', () => {
+    db.clearAll()
+    lastTrackedPuuid = null
+    return true
+  })
+
+  ipcMain.handle('shell:openDbFolder', () => {
+    shell.showItemInFolder(db.getPath())
+  })
+
+  ipcMain.handle('updater:getState', () => updater.getState())
+  ipcMain.handle('updater:check', () => updater.checkForUpdates(false))
+  ipcMain.handle('updater:downloadAndInstall', () => updater.downloadAndInstall())
+  ipcMain.handle('updater:openReleasePage', () => {
+    updater.openReleasePage()
+  })
+}
+
+const gotSingleInstanceLock = app.requestSingleInstanceLock()
+if (!gotSingleInstanceLock) {
+  app.quit()
+} else {
+  app.on('second-instance', () => {
+    showOrFocusWindow()
+  })
+}
+
+app.whenReady().then(async () => {
+  try {
+    const userDataDir = app.getPath('userData')
+    settingsStore = new SettingsStore(userDataDir)
+    db = new LocalDatabase(userDataDir)
+    await db.init()
+
+    metadataManager = new MetadataManager(userDataDir)
+    void metadataManager.refresh(false)
+
+    connector = new LcuConnector()
+    lcuService = new LcuService(connector, db)
+    updater = new GitHubUpdater(() => {
+      isQuitting = true
+      app.quit()
+    })
+
+    updater.on('state-change', (state) => {
+      sendToRenderer('event:update-state', state)
+    })
+
+    setTimeout(() => {
+      void updater.checkForUpdates(true)
+    }, 5000)
+
+    trayManager = new TrayManager({
+      onToggleWindow: () => toggleWindowVisibility(),
+      onToggleAutoAccept: (enabled) => {
+        const updated = settingsStore.update({ autoAccept: enabled })
+        trayManager.updateMenu(updated.autoAccept, updated.globalShortcut)
+        sendToRenderer('event:settings-updated', updated)
+      },
+      onQuit: () => {
+        isQuitting = true
+        app.quit()
+      }
+    })
+
+    const initialSettings = settingsStore.get()
+    trayManager.init(initialSettings.autoAccept, initialSettings.globalShortcut)
+    applyGlobalShortcut(initialSettings.globalShortcut)
+
+    connector.on('connection-change', () => {
+      pushStatusToRenderer()
+    })
+
+    connector.on('gameflow-change', (phase: string) => {
+      pushStatusToRenderer()
+      const currentSettings = settingsStore.get()
+
+      if (phase === 'ReadyCheck' && currentSettings.autoAccept) {
+        const now = Date.now()
+        if (now - lastAutoAcceptAt > 3000) {
+          lastAutoAcceptAt = now
+          void lcuService.acceptReadyCheck().then((ok) => {
+            if (ok) {
+              sendToRenderer('event:toast', '已自动接受对局')
+            }
+          })
+        }
+      }
+
+      if (phase === 'ChampSelect' || phase === 'InProgress' || phase === 'GameStart') {
+        sendToRenderer('event:live-session-updated')
+        if (currentSettings.autoSwitchChampSelect) {
+          sendToRenderer('event:auto-switch-live')
+        }
+      }
+
+      if (phase === 'EndOfGame' || phase === 'PreEndOfGame' || phase === 'WaitingForStats') {
+        if (endOfGameSyncTimer) clearTimeout(endOfGameSyncTimer)
+        endOfGameSyncTimer = setTimeout(() => {
+          void handleAutoSyncAfterGame()
+        }, 3500)
+      }
+    })
+
+    let champSelectDebounce: NodeJS.Timeout | null = null
+    connector.on('champ-select-change', () => {
+      if (champSelectDebounce) clearTimeout(champSelectDebounce)
+      champSelectDebounce = setTimeout(() => {
+        sendToRenderer('event:live-session-updated')
+      }, 600)
+    })
+
+    registerIpcHandlers()
+    createWindow()
+    connector.start()
+  } catch (err) {
+    console.error('[HexLens] Startup error:', err)
+  }
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) {
+      createWindow()
+    } else {
+      showOrFocusWindow()
+    }
+  })
+})
+
+app.on('will-quit', () => {
+  globalShortcut.unregisterAll()
+  trayManager?.destroy()
+})
+
+app.on('before-quit', () => {
+  isQuitting = true
+  if (endOfGameSyncTimer) clearTimeout(endOfGameSyncTimer)
+  connector?.stop()
+  db?.close()
+})
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') {
+    app.quit()
+  }
+})

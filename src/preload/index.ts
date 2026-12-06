@@ -1,0 +1,121 @@
+import { contextBridge, ipcRenderer } from 'electron'
+import type {
+  AppSettings,
+  ChampionDrilldown,
+  LcuConnectionState,
+  LiveSessionSnapshot,
+  LocalAnalyticsSnapshot,
+  MatchSummary,
+  PlayerSearchResult,
+  QueueFilter,
+  RecentSearchItem,
+  StaticMetadataBundle,
+  UpdateState
+} from '@shared/types'
+
+const hexlensApi = {
+  window: {
+    minimize: (): Promise<void> => ipcRenderer.invoke('window:minimize'),
+    maximize: (): Promise<boolean> => ipcRenderer.invoke('window:maximize'),
+    close: (): Promise<void> => ipcRenderer.invoke('window:close'),
+    quit: (): Promise<void> => ipcRenderer.invoke('window:quit'),
+    isMaximized: (): Promise<boolean> => ipcRenderer.invoke('window:isMaximized')
+  },
+  settings: {
+    get: (): Promise<AppSettings> => ipcRenderer.invoke('settings:get'),
+    update: (patch: Partial<AppSettings>): Promise<AppSettings> =>
+      ipcRenderer.invoke('settings:update', patch),
+    onUpdated: (callback: (settings: AppSettings) => void): (() => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, s: AppSettings): void => callback(s)
+      ipcRenderer.on('event:settings-updated', listener)
+      return () => ipcRenderer.removeListener('event:settings-updated', listener)
+    }
+  },
+  app: {
+    getStatus: (): Promise<LcuConnectionState> => ipcRenderer.invoke('app:getStatus'),
+    reconnectLcu: (): Promise<LcuConnectionState> => ipcRenderer.invoke('app:reconnectLcu'),
+    onStatusChange: (callback: (state: LcuConnectionState) => void): (() => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, state: LcuConnectionState): void => {
+        callback(state)
+      }
+      ipcRenderer.on('event:lcu-status', listener)
+      return () => ipcRenderer.removeListener('event:lcu-status', listener)
+    },
+    onLiveSessionUpdate: (callback: () => void): (() => void) => {
+      const listener = (): void => callback()
+      ipcRenderer.on('event:live-session-updated', listener)
+      return () => ipcRenderer.removeListener('event:live-session-updated', listener)
+    },
+    onAutoSwitchLive: (callback: () => void): (() => void) => {
+      const listener = (): void => callback()
+      ipcRenderer.on('event:auto-switch-live', listener)
+      return () => ipcRenderer.removeListener('event:auto-switch-live', listener)
+    },
+    onMatchesSynced: (callback: () => void): (() => void) => {
+      const listener = (): void => callback()
+      ipcRenderer.on('event:matches-synced', listener)
+      return () => ipcRenderer.removeListener('event:matches-synced', listener)
+    },
+    onToast: (callback: (message: string) => void): (() => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, msg: string): void => callback(msg)
+      ipcRenderer.on('event:toast', listener)
+      return () => ipcRenderer.removeListener('event:toast', listener)
+    }
+  },
+  metadata: {
+    get: (): Promise<StaticMetadataBundle> => ipcRenderer.invoke('metadata:get'),
+    refresh: (): Promise<StaticMetadataBundle> => ipcRenderer.invoke('metadata:refresh')
+  },
+  summoner: {
+    getCurrent: (): Promise<PlayerSearchResult | null> =>
+      ipcRenderer.invoke('summoner:getCurrent'),
+    search: (query: string): Promise<PlayerSearchResult> =>
+      ipcRenderer.invoke('summoner:search', query),
+    getRecentSearches: (): Promise<RecentSearchItem[]> =>
+      ipcRenderer.invoke('summoner:getRecentSearches'),
+    suggest: (prefix: string): Promise<RecentSearchItem[]> =>
+      ipcRenderer.invoke('summoner:suggest', prefix)
+  },
+  match: {
+    getDetail: (gameId: number, focusPuuid?: string): Promise<MatchSummary> =>
+      ipcRenderer.invoke('match:getDetail', gameId, focusPuuid)
+  },
+  live: {
+    getSnapshot: (): Promise<LiveSessionSnapshot> => ipcRenderer.invoke('live:getSnapshot')
+  },
+  analytics: {
+    get: (
+      puuid: string | null,
+      queueFilter: QueueFilter = 'all'
+    ): Promise<LocalAnalyticsSnapshot> => ipcRenderer.invoke('analytics:get', puuid, queueFilter),
+    championDrilldown: (
+      puuid: string | null,
+      championId: number,
+      queueFilter: QueueFilter = 'all'
+    ): Promise<ChampionDrilldown> =>
+      ipcRenderer.invoke('analytics:championDrilldown', puuid, championId, queueFilter),
+    syncCurrent: (queueFilter: QueueFilter = 'all'): Promise<LocalAnalyticsSnapshot> =>
+      ipcRenderer.invoke('analytics:syncCurrent', queueFilter)
+  },
+  db: {
+    clear: (): Promise<boolean> => ipcRenderer.invoke('db:clear'),
+    openFolder: (): Promise<void> => ipcRenderer.invoke('shell:openDbFolder')
+  },
+  updater: {
+    getState: (): Promise<UpdateState> => ipcRenderer.invoke('updater:getState'),
+    check: (): Promise<UpdateState> => ipcRenderer.invoke('updater:check'),
+    downloadAndInstall: (): Promise<UpdateState> =>
+      ipcRenderer.invoke('updater:downloadAndInstall'),
+    openReleasePage: (): Promise<void> => ipcRenderer.invoke('updater:openReleasePage'),
+    onStateChange: (callback: (state: UpdateState) => void): (() => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, state: UpdateState): void =>
+        callback(state)
+      ipcRenderer.on('event:update-state', listener)
+      return () => ipcRenderer.removeListener('event:update-state', listener)
+    }
+  }
+}
+
+export type HexLensApi = typeof hexlensApi
+
+contextBridge.exposeInMainWorld('hexlens', hexlensApi)

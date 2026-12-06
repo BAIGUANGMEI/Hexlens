@@ -1,0 +1,47 @@
+{
+  "name": "hexlens",
+  "version": "1.0.0",
+  "description": "HexLens - 英雄联盟国服战绩查询与海克斯数据分析桌面软件",
+  "author": "BAIGUANGMEI",
+  "license": "MIT",
+  "homepage": "https://github.com/BAIGUANGMEI/Hexlens",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/BAIGUANGMEI/Hexlens.git"
+  },
+  "main": "./out/main/index.js",
+  "scripts": {
+    "dev": "electron-vite dev",
+    "start": "electron .",
+    "build": "electron-vite build",
+    "preview": "electron-vite preview",
+    "typecheck:node": "tsc --noEmit -p tsconfig.node.json --composite false",
+    "typecheck:web": "tsc --noEmit -p tsconfig.web.json --composite false",
+    "typecheck": "pnpm run typecheck:node && pnpm run typecheck:web",
+    "dist:win": "pnpm run build && electron-builder --win",
+    "dist:portable": "pnpm run build && electron-builder --win portable"
+  },
+  "dependencies": {
+    "lucide-react": "^0.487.0",
+    "sql.js": "^1.13.0",
+    "ws": "^8.18.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@types/sql.js": "^1.4.9",
+    "@types/ws": "^8.18.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "autoprefixer": "^10.4.21",
+    "electron": "^35.1.5",
+    "electron-builder": "^26.18.0",
+    "electron-vite": "^3.1.0",
+    "postcss": "^8.5.3",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "tailwindcss": "^3.4.17",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.4"
+  }
+}

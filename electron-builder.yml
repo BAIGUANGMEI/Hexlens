@@ -1,0 +1,32 @@
+appId: com.hexlens.app
+productName: HexLens
+directories:
+  buildResources: build
+  output: dist
+files:
+  - out/**/*
+  - package.json
+extraResources:
+  - from: node_modules/sql.js/dist/sql-wasm.wasm
+    to: sql-wasm.wasm
+asarUnpack:
+  - "**/*.wasm"
+win:
+  icon: build/icon.ico
+  requestedExecutionLevel: requireAdministrator
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: HexLens
+  artifactName: HexLens-Setup-${version}.exe
+portable:
+  artifactName: HexLens-${version}-Portable.exe

@@ -1,0 +1,325 @@
+export type QueueFilter = 'all' | 'hex-aram' | 'arena' | 'aram' | 'ranked' | 'other'
+
+export type AugmentRarity = 'silver' | 'gold' | 'prismatic' | 'unknown'
+
+export type UiDensity = 'comfortable' | 'compact'
+
+export interface WindowBounds {
+  width: number
+  height: number
+  x?: number
+  y?: number
+  isMaximized?: boolean
+}
+
+export interface AppSettings {
+  autoAccept: boolean
+  autoSwitchChampSelect: boolean
+  minimizeToTray: boolean
+  globalShortcut: string
+  density: UiDensity
+  windowBounds?: WindowBounds
+}
+
+export interface LcuConnectionState {
+  connected: boolean
+  port: number | null
+  gameflowPhase: string
+  error: string | null
+  lastCheckedAt: number
+}
+
+export interface SummonerProfile {
+  puuid: string
+  summonerId?: number
+  gameName: string
+  tagLine: string
+  displayName: string
+  profileIconId: number
+  summonerLevel: number
+  rankedSolo?: RankedTierInfo | null
+  rankedFlex?: RankedTierInfo | null
+}
+
+export interface RankedTierInfo {
+  queueType: string
+  tier: string
+  division: string
+  leaguePoints: number
+  wins: number
+  losses: number
+}
+
+export interface ParticipantRecord {
+  puuid: string
+  summonerId?: number
+  gameName: string
+  tagLine: string
+  teamId: number
+  championId: number
+  spell1Id: number
+  spell2Id: number
+  win: boolean
+  kills: number
+  deaths: number
+  assists: number
+  champLevel: number
+  totalDamageDealtToChampions: number
+  totalDamageTaken: number
+  totalHeal: number
+  goldEarned: number
+  cs: number
+  items: number[]
+  augments: number[]
+  placement?: number
+  subteamPlacement?: number
+  playerSubteamId?: number
+  // Enriched performance metrics
+  killParticipation?: number
+  damageShare?: number
+  damageTakenShare?: number
+  perfScore?: number
+  badge?: 'MVP' | 'SVP' | null
+}
+
+export interface MatchSummary {
+  gameId: number
+  queueId: number
+  queueName: string
+  queueCategory: Exclude<QueueFilter, 'all'>
+  gameMode: string
+  gameCreation: number
+  gameDuration: number
+  focusParticipant: ParticipantRecord
+  participants: ParticipantRecord[]
+  isDetailLoaded: boolean
+}
+
+export interface PlayerSearchResult {
+  summoner: SummonerProfile
+  matches: MatchSummary[]
+  fromCache: boolean
+}
+
+export interface PremadeTag {
+  groupId: number
+  label: string
+  size: number
+}
+
+export interface LivePlayerAnalysis {
+  cellId: number
+  teamId: number
+  puuid: string
+  summonerId: number
+  gameName: string
+  tagLine: string
+  profileIconId: number
+  assignedPosition: string
+  selectedChampionId: number
+  championPickIntent: number
+  isSelf: boolean
+  recentGames: number
+  recentWins: number
+  winRate: number
+  avgKda: number
+  avgKills: number
+  avgDeaths: number
+  avgAssists: number
+  recentForm: boolean[]
+  recentGameIds: number[]
+  premade?: PremadeTag | null
+  topChampions: Array<{
+    championId: number
+    games: number
+    wins: number
+    winRate: number
+  }>
+  tags: Array<{
+    label: string
+    tone: 'positive' | 'warning' | 'neutral' | 'gold'
+  }>
+  recentMatches: MatchSummary[]
+}
+
+export interface LiveSessionSnapshot {
+  mode: 'idle' | 'champ-select' | 'in-progress'
+  gameflowPhase: string
+  queueId: number
+  queueName: string
+  allyTeam: LivePlayerAnalysis[]
+  enemyTeam: LivePlayerAnalysis[]
+  updatedAt: number
+}
+
+export interface ChampionMeta {
+  id: number
+  key: string
+  name: string
+  title: string
+  iconUrl: string
+}
+
+export interface ItemMeta {
+  id: number
+  name: string
+  plaintext: string
+  description: string
+  goldTotal: number
+  iconUrl: string
+}
+
+export interface SpellMeta {
+  id: number
+  name: string
+  description: string
+  iconUrl: string
+}
+
+export interface AugmentMeta {
+  id: number
+  name: string
+  description: string
+  rarity: AugmentRarity
+  iconUrl: string
+}
+
+export interface StaticMetadataBundle {
+  version: string
+  fetchedAt: number
+  champions: Record<number, ChampionMeta>
+  items: Record<number, ItemMeta>
+  spells: Record<number, SpellMeta>
+  augments: Record<number, AugmentMeta>
+  profileIconBaseUrl: string
+}
+
+export interface LocalChampionStat {
+  championId: number
+  games: number
+  wins: number
+  losses: number
+  winRate: number
+  avgKills: number
+  avgDeaths: number
+  avgAssists: number
+  kda: number
+  avgDamage: number
+  avgGold: number
+  avgCs: number
+}
+
+export interface LocalAugmentStat {
+  augmentId: number
+  games: number
+  wins: number
+  winRate: number
+}
+
+export interface PartnerStat {
+  puuid: string
+  gameName: string
+  tagLine: string
+  games: number
+  wins: number
+  losses: number
+  winRate: number
+  lastPlayedAt: number
+}
+
+export interface TrendPoint {
+  index: number
+  gameId: number
+  win: boolean
+  rollingWinRate: number
+  gameCreation: number
+}
+
+export interface TimeSlotStat {
+  slotKey: 'morning' | 'afternoon' | 'evening' | 'late-night'
+  label: string
+  range: string
+  games: number
+  wins: number
+  winRate: number
+}
+
+export interface ChampionDrilldown {
+  championId: number
+  games: number
+  wins: number
+  winRate: number
+  items: Array<{
+    itemId: number
+    games: number
+    wins: number
+    winRate: number
+  }>
+  augments: LocalAugmentStat[]
+  recentMatches: MatchSummary[]
+}
+
+export interface LocalAnalyticsSnapshot {
+  dbPath: string
+  totalCachedMatches: number
+  totalCachedSummoners: number
+  trackedSummoner: SummonerProfile | null
+  totalTrackedGames: number
+  totalTrackedWins: number
+  overallWinRate: number
+  modeBreakdown: Array<{
+    category: Exclude<QueueFilter, 'all'>
+    label: string
+    games: number
+    wins: number
+    winRate: number
+  }>
+  championStats: LocalChampionStat[]
+  augmentStats: LocalAugmentStat[]
+  partnerStats: PartnerStat[]
+  winRateTrend: TrendPoint[]
+  timeSlotStats: TimeSlotStat[]
+}
+
+export interface RecentSearchItem {
+  puuid: string
+  gameName: string
+  tagLine: string
+  profileIconId: number
+  summonerLevel: number
+  updatedAt: number
+  coGames?: number
+}
+
+export type UpdatePhase =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'up-to-date'
+  | 'downloading'
+  | 'installing'
+  | 'error'
+
+export interface UpdateAssetInfo {
+  name: string
+  downloadUrl: string
+  size: number
+  kind: 'setup' | 'portable'
+}
+
+export interface UpdateState {
+  phase: UpdatePhase
+  currentVersion: string
+  latestVersion: string | null
+  releaseName: string | null
+  releaseNotes: string | null
+  releaseUrl: string | null
+  publishedAt: string | null
+  asset: UpdateAssetInfo | null
+  progress: number
+  downloadedBytes: number
+  totalBytes: number
+  downloadedFilePath: string | null
+  error: string | null
+  checkedAt: number | null
+}
