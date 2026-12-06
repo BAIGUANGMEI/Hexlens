@@ -9,7 +9,7 @@ import { createAppNativeIcon, TrayManager } from './tray'
 import { GitHubUpdater } from './updater/githubUpdater'
 import { detectActiveChampion } from './lcu/liveClient'
 import { AugmentAdvisorService } from './augments/advisor'
-import { scanScreenAugmentCards } from './augments/screenOcr'
+import { LiveAugmentOverlayController } from './augments/liveWatcher'
 import { OverlayWindowManager } from './overlay'
 import type {
   AppSettings,
@@ -21,7 +21,7 @@ import type {
   LocalAnalyticsSnapshot,
   MatchPageResult,
   MatchSummary,
-  OverlayScanResult,
+  OverlayWatcherStatus,
   PlayerSearchResult,
   QueueFilter
 } from '@shared/types'
@@ -36,6 +36,7 @@ let trayManager: TrayManager
 let updater: GitHubUpdater
 let augmentAdvisor: AugmentAdvisorService
 let overlayManager: OverlayWindowManager
+let liveOverlayController: LiveAugmentOverlayController
 
 let lastTrackedPuuid: string | null = null
 let lastAdvisorChampionId: number | null = null
@@ -112,11 +113,7 @@ function applyOverlayShortcut(accelerator: string): void {
   if (!cleaned) return
   try {
     const ok = globalShortcut.register(cleaned, () => {
-      if (overlayManager.isVisible()) {
-        overlayManager.hide()
-      } else {
-        void performAugmentScanAndShowOverlay()
-      }
+      void liveOverlayController.forceScanNow(lastAdvisorChampionId, lastAdvisorMode)
     })
     if (ok) {
       registeredOverlayShortcut = cleaned
@@ -124,72 +121,6 @@ function applyOverlayShortcut(accelerator: string): void {
   } catch {
     // ignore invalid accelerator
   }
-}
-
-async function performAugmentScanAndShowOverlay(
-  overrideChampionId?: number | null,
-  overrideMode?: AugmentAdvisorMode
-): Promise<OverlayScanResult> {
-  const wasVisible = overlayManager.isVisible()
-  if (wasVisible) {
-    overlayManager.hide()
-    await new Promise((r) => setTimeout(r, 140))
-  }
-
-  const metadata = metadataManager.getBundle()
-  const active = await detectActiveChampion(connector, metadata, lastTrackedPuuid)
-
-  const championId = overrideChampionId ?? active.championId ?? lastAdvisorChampionId
-  const mode: AugmentAdvisorMode =
-    overrideMode ?? (active.championId ? active.mode : lastAdvisorMode)
-
-  if (championId) {
-    lastAdvisorChampionId = championId
-    lastAdvisorMode = mode
-  }
-
-  let guide: ChampionAugmentGuide | null = null
-  if (championId) {
-    guide = await augmentAdvisor.getChampionGuide(championId, mode, metadata, lastTrackedPuuid)
-  }
-
-  const ratings = guide?.augments ?? []
-  let slots: OverlayScanResult['slots'] = [
-    { slot: 'left', slotLabel: '左侧海克斯', rawText: '', confidence: 0, rating: null, isBest: false },
-    { slot: 'center', slotLabel: '中间海克斯', rawText: '', confidence: 0, rating: null, isBest: false },
-    { slot: 'right', slotLabel: '右侧海克斯', rawText: '', confidence: 0, rating: null, isBest: false }
-  ]
-  let rawLines: string[] = []
-  let error: string | null = null
-
-  try {
-    if (ratings.length > 0) {
-      const scan = await scanScreenAugmentCards(ratings)
-      slots = scan.slots
-      rawLines = scan.rawLines
-    } else {
-      error = '尚未检测到当前对局英雄，可在下方搜索框或主界面「海克斯强度」页手动选择英雄。'
-    }
-  } catch (err) {
-    error = err instanceof Error ? err.message : '屏幕识别失败，可使用下方关键词秒搜'
-  }
-
-  const result: OverlayScanResult = {
-    championId: championId ?? null,
-    championName: guide?.championName ?? active.championName ?? '未检测到英雄',
-    championIconUrl: guide?.championIconUrl ?? '',
-    mode,
-    patch: guide?.patch ?? metadata.version,
-    scannedAt: Date.now(),
-    slots,
-    rawLines,
-    topRecommended: ratings.filter((a) => a.tierNum === 1).slice(0, 8),
-    allRatings: ratings,
-    error
-  }
-
-  overlayManager.showResult(result)
-  return result
 }
 
 function resolveInitialBounds(): {
@@ -358,6 +289,9 @@ function registerIpcHandlers(): void {
     }
     if (patch.overlayShortcut !== undefined) {
       applyOverlayShortcut(updated.overlayShortcut)
+    }
+    if (patch.autoOverlay !== undefined) {
+      liveOverlayController.setEnabled(updated.autoOverlay)
     }
     trayManager.updateMenu(updated.autoAccept, updated.globalShortcut, updated.overlayShortcut)
     sendToRenderer('event:settings-updated', updated)
@@ -620,26 +554,33 @@ function registerIpcHandlers(): void {
   )
 
   ipcMain.handle(
-    'augment:scanOverlay',
+    'augment:startWatcher',
     async (
       _event,
       overrideChampionId?: number | null,
       overrideMode?: AugmentAdvisorMode
-    ): Promise<OverlayScanResult> => {
-      return performAugmentScanAndShowOverlay(overrideChampionId, overrideMode)
+    ): Promise<OverlayWatcherStatus> => {
+      if (overrideChampionId) lastAdvisorChampionId = overrideChampionId
+      if (overrideMode) lastAdvisorMode = overrideMode
+      return liveOverlayController.forceScanNow(overrideChampionId, overrideMode)
     }
   )
+
+  ipcMain.handle('augment:stopWatcher', () => {
+    liveOverlayController.stop()
+    return liveOverlayController.getStatus()
+  })
+
+  ipcMain.handle('augment:getWatcherStatus', () => {
+    return liveOverlayController.getStatus()
+  })
 
   ipcMain.handle('overlay:hide', () => {
     overlayManager.hide()
   })
 
-  ipcMain.handle('overlay:rescan', async () => {
-    return performAugmentScanAndShowOverlay()
-  })
-
-  ipcMain.handle('overlay:getLastResult', () => {
-    return overlayManager.getLastResult()
+  ipcMain.handle('overlay:getLastHud', () => {
+    return overlayManager.getLastPayload()
   })
 }
 
@@ -666,6 +607,21 @@ app.whenReady().then(async () => {
     lcuService = new LcuService(connector, db)
     augmentAdvisor = new AugmentAdvisorService(userDataDir, db)
     overlayManager = new OverlayWindowManager()
+    liveOverlayController = new LiveAugmentOverlayController(
+      connector,
+      metadataManager,
+      augmentAdvisor,
+      overlayManager,
+      () => lastTrackedPuuid
+    )
+    liveOverlayController.on('status-change', (st) => {
+      sendToRenderer('event:watcher-status', st)
+    })
+
+    screen.on('display-metrics-changed', () => {
+      overlayManager.syncBounds()
+    })
+
     updater = new GitHubUpdater(() => {
       isQuitting = true
       app.quit()
@@ -682,7 +638,7 @@ app.whenReady().then(async () => {
     trayManager = new TrayManager({
       onToggleWindow: () => toggleWindowVisibility(),
       onScanOverlay: () => {
-        void performAugmentScanAndShowOverlay()
+        void liveOverlayController.forceScanNow(lastAdvisorChampionId, lastAdvisorMode)
       },
       onToggleAutoAccept: (enabled) => {
         const updated = settingsStore.update({ autoAccept: enabled })
@@ -696,6 +652,7 @@ app.whenReady().then(async () => {
     })
 
     const initialSettings = settingsStore.get()
+    liveOverlayController.setEnabled(initialSettings.autoOverlay)
     trayManager.init(
       initialSettings.autoAccept,
       initialSettings.globalShortcut,
@@ -704,12 +661,18 @@ app.whenReady().then(async () => {
     applyGlobalShortcut(initialSettings.globalShortcut)
     applyOverlayShortcut(initialSettings.overlayShortcut)
 
-    connector.on('connection-change', () => {
+    connector.on('connection-change', (st: { connected: boolean; gameflowPhase: string }) => {
       pushStatusToRenderer()
+      if (st.connected) {
+        liveOverlayController.onGameflowPhaseChange(st.gameflowPhase)
+      } else {
+        liveOverlayController.stop()
+      }
     })
 
     connector.on('gameflow-change', (phase: string) => {
       pushStatusToRenderer()
+      liveOverlayController.onGameflowPhaseChange(phase)
       const currentSettings = settingsStore.get()
 
       if (phase === 'ReadyCheck' && currentSettings.autoAccept) {
@@ -765,6 +728,7 @@ app.whenReady().then(async () => {
 
 app.on('will-quit', () => {
   globalShortcut.unregisterAll()
+  liveOverlayController?.stop()
   overlayManager?.destroy()
   trayManager?.destroy()
 })

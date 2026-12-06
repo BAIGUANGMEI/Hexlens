@@ -9,7 +9,8 @@ import type {
   LocalAnalyticsSnapshot,
   MatchPageResult,
   MatchSummary,
-  OverlayScanResult,
+  OverlayHudPayload,
+  OverlayWatcherStatus,
   PlayerSearchResult,
   QueueFilter,
   RecentSearchItem,
@@ -150,28 +151,30 @@ const hexlensApi = {
       forceRefresh = false
     ): Promise<ChampionAugmentGuide> =>
       ipcRenderer.invoke('augment:getGuide', championId, mode, forceRefresh),
-    scanOverlay: (
+    startWatcher: (
       overrideChampionId?: number | null,
       overrideMode?: AugmentAdvisorMode
-    ): Promise<OverlayScanResult> =>
-      ipcRenderer.invoke('augment:scanOverlay', overrideChampionId, overrideMode)
+    ): Promise<OverlayWatcherStatus> =>
+      ipcRenderer.invoke('augment:startWatcher', overrideChampionId, overrideMode),
+    stopWatcher: (): Promise<OverlayWatcherStatus> =>
+      ipcRenderer.invoke('augment:stopWatcher'),
+    getWatcherStatus: (): Promise<OverlayWatcherStatus> =>
+      ipcRenderer.invoke('augment:getWatcherStatus'),
+    onWatcherStatus: (callback: (status: OverlayWatcherStatus) => void): (() => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, st: OverlayWatcherStatus): void =>
+        callback(st)
+      ipcRenderer.on('event:watcher-status', listener)
+      return () => ipcRenderer.removeListener('event:watcher-status', listener)
+    }
   },
   overlay: {
     hide: (): Promise<void> => ipcRenderer.invoke('overlay:hide'),
-    rescan: (): Promise<OverlayScanResult> => ipcRenderer.invoke('overlay:rescan'),
-    getLastResult: (): Promise<OverlayScanResult | null> =>
-      ipcRenderer.invoke('overlay:getLastResult'),
-    onData: (callback: (data: OverlayScanResult) => void): (() => void) => {
-      const listener = (_event: Electron.IpcRendererEvent, data: OverlayScanResult): void =>
+    getLastHud: (): Promise<OverlayHudPayload> => ipcRenderer.invoke('overlay:getLastHud'),
+    onHud: (callback: (data: OverlayHudPayload) => void): (() => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, data: OverlayHudPayload): void =>
         callback(data)
-      ipcRenderer.on('event:overlay-data', listener)
-      return () => ipcRenderer.removeListener('event:overlay-data', listener)
-    },
-    onScanning: (callback: (scanning: boolean) => void): (() => void) => {
-      const listener = (_event: Electron.IpcRendererEvent, scanning: boolean): void =>
-        callback(scanning)
-      ipcRenderer.on('event:overlay-scanning', listener)
-      return () => ipcRenderer.removeListener('event:overlay-scanning', listener)
+      ipcRenderer.on('event:overlay-hud', listener)
+      return () => ipcRenderer.removeListener('event:overlay-hud', listener)
     }
   }
 }

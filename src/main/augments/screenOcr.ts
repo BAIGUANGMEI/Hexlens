@@ -1,25 +1,39 @@
-import { execFile } from 'child_process'
+import { EventEmitter } from 'events'
+import { spawn, type ChildProcessWithoutNullStreams } from 'child_process'
 import fs from 'fs'
 import os from 'os'
 import path from 'path'
-import { promisify } from 'util'
-import { desktopCapturer, screen } from 'electron'
-import type { ChampionAugmentRating, DetectedAugmentSlot } from '@shared/types'
-import { matchAugmentRatingFromLines } from './advisor'
+import readline from 'readline'
+import type { CardBadgeItem, ChampionAugmentRating } from '@shared/types'
 
-const execFileAsync = promisify(execFile)
-
-interface OcrSlotLine {
-  slot: 'left' | 'center' | 'right'
+export interface OcrChunk {
   text: string
+  xCenterRatio: number
   yRatio: number
+  wRatio: number
+  hRatio: number
 }
 
-const OCR_POWERSHELL_SCRIPT = `
-param([string]$ImagePath)
+interface WorkerFrameEvent {
+  ms: number
+  chunks: OcrChunk[]
+}
+
+const WATCHER_POWERSHELL_SCRIPT = `
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public class HexDpiNative {
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] public static extern int GetSystemMetrics(int nIndex);
+}
+"@
+[void][HexDpiNative]::SetProcessDPIAware()
+
+Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
 $null = [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
@@ -37,195 +51,412 @@ function AwaitOp($winRtOp, $resultType) {
   return $task.Result
 }
 
-$fs = [System.IO.File]::OpenRead($ImagePath)
+$engine = $null
 try {
-  $stream = [System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($fs)
-  $decoder = AwaitOp ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
-  $bitmap = AwaitOp ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+  $lang = [Windows.Globalization.Language]::new('zh-Hans-CN')
+  $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang)
+} catch {}
+if ($null -eq $engine) {
+  $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+}
+if ($null -eq $engine) {
+  Write-Output '{"error":"NO_OCR_ENGINE"}'
+  exit 1
+}
 
-  $engine = $null
-  try {
-    $lang = [Windows.Globalization.Language]::new('zh-Hans-CN')
-    $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang)
-  } catch {}
-  if ($null -eq $engine) {
-    $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
-  }
-  if ($null -eq $engine) {
-    Write-Output '[]'
-    exit 0
-  }
+$screenW = [Math]::Max(800, [HexDpiNative]::GetSystemMetrics(0))
+$screenH = [Math]::Max(600, [HexDpiNative]::GetSystemMetrics(1))
 
-  $ocrResult = AwaitOp ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
-  $w = [double][Math]::Max(1, $bitmap.PixelWidth)
-  $h = [double][Math]::Max(1, $bitmap.PixelHeight)
+# Wide central band covering 3-card and 4-card (城邦) Hextech Augment layouts
+$cropX = [int]($screenW * 0.04)
+$cropY = [int]($screenH * 0.16)
+$cropW = [int]($screenW * 0.92)
+$cropH = [int]($screenH * 0.62)
+$gapThreshold = [double]([Math]::Max(24, $screenW * 0.024))
 
-  $out = @()
-  foreach ($line in $ocrResult.Lines) {
-    $buckets = @{ left = @(); center = @(); right = @() }
-    $minY = 99999.0
-    foreach ($word in $line.Words) {
-      $cx = ($word.BoundingRect.X + $word.BoundingRect.Width / 2.0) / $w
-      if ($word.BoundingRect.Y -lt $minY) { $minY = $word.BoundingRect.Y }
-      if ($cx -lt 0.34) { $buckets.left += $word.Text }
-      elseif ($cx -le 0.66) { $buckets.center += $word.Text }
-      else { $buckets.right += $word.Text }
+$bmp = New-Object System.Drawing.Bitmap($cropW, $cropH, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
+$gfx = [System.Drawing.Graphics]::FromImage($bmp)
+$sizeObj = New-Object System.Drawing.Size($cropW, $cropH)
+
+function Get-Fingerprint($bitmap) {
+  $sb = New-Object System.Text.StringBuilder(160)
+  for ($gy = 1; $gy -le 6; $gy++) {
+    $py = [int]($cropH * $gy / 7.0)
+    for ($gx = 1; $gx -le 10; $gx++) {
+      $px = [int]($cropW * $gx / 11.0)
+      $c = $bitmap.GetPixel($px, $py)
+      [void]$sb.Append([char](48 + ($c.R -shr 5)))
+      [void]$sb.Append([char](48 + ($c.G -shr 5)))
+      [void]$sb.Append([char](48 + ($c.B -shr 5)))
     }
-    foreach ($k in @('left', 'center', 'right')) {
-      if ($buckets[$k].Count -gt 0) {
-        $out += [PSCustomObject]@{
-          slot = $k
-          text = ($buckets[$k] -join '')
-          yRatio = [Math]::Round($minY / $h, 4)
+  }
+  return $sb.ToString()
+}
+
+function Run-OcrFrame($bitmap) {
+  $sw = [System.Diagnostics.Stopwatch]::StartNew()
+  $ms = New-Object System.IO.MemoryStream
+  $bitmap.Save($ms, [System.Drawing.Imaging.ImageFormat]::Bmp)
+  $ms.Position = 0
+  $ras = [System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($ms)
+  $decoder = AwaitOp ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($ras)) ([Windows.Graphics.Imaging.BitmapDecoder])
+  $sbm = AwaitOp ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+  $res = AwaitOp ($engine.RecognizeAsync($sbm)) ([Windows.Media.Ocr.OcrResult])
+  $ras.Dispose()
+  $ms.Dispose()
+  $sw.Stop()
+
+  $chunks = @()
+  foreach ($line in $res.Lines) {
+    $words = @($line.Words)
+    if ($words.Count -eq 0) { continue }
+    $curText = $words[0].Text
+    $curX1 = [double]$words[0].BoundingRect.X
+    $curY1 = [double]$words[0].BoundingRect.Y
+    $curX2 = $curX1 + [double]$words[0].BoundingRect.Width
+    $curY2 = $curY1 + [double]$words[0].BoundingRect.Height
+
+    for ($i = 1; $i -lt $words.Count; $i++) {
+      $w = $words[$i]
+      $wx1 = [double]$w.BoundingRect.X
+      $wy1 = [double]$w.BoundingRect.Y
+      $wx2 = $wx1 + [double]$w.BoundingRect.Width
+      $wy2 = $wy1 + [double]$w.BoundingRect.Height
+      $gap = $wx1 - $curX2
+
+      if ($gap -gt $gapThreshold) {
+        $chunks += [PSCustomObject]@{
+          text = $curText
+          xCenterRatio = [Math]::Round(($cropX + ($curX1 + $curX2) / 2.0) / $screenW, 4)
+          yRatio = [Math]::Round(($cropY + $curY1) / $screenH, 4)
+          wRatio = [Math]::Round(($curX2 - $curX1) / $screenW, 4)
+          hRatio = [Math]::Round(($curY2 - $curY1) / $screenH, 4)
         }
+        $curText = $w.Text
+        $curX1 = $wx1; $curY1 = $wy1; $curX2 = $wx2; $curY2 = $wy2
+      } else {
+        $curText += $w.Text
+        if ($wx2 -gt $curX2) { $curX2 = $wx2 }
+        if ($wy1 -lt $curY1) { $curY1 = $wy1 }
+        if ($wy2 -gt $curY2) { $curY2 = $wy2 }
       }
     }
+
+    $chunks += [PSCustomObject]@{
+      text = $curText
+      xCenterRatio = [Math]::Round(($cropX + ($curX1 + $curX2) / 2.0) / $screenW, 4)
+      yRatio = [Math]::Round(($cropY + $curY1) / $screenH, 4)
+      wRatio = [Math]::Round(($curX2 - $curX1) / $screenW, 4)
+      hRatio = [Math]::Round(($curY2 - $curY1) / $screenH, 4)
+    }
   }
 
-  $stream.Dispose()
-  ConvertTo-Json -InputObject @($out) -Compress
+  $payload = [PSCustomObject]@{
+    ms = $sw.ElapsedMilliseconds
+    chunks = @($chunks)
+  }
+  Write-Output (ConvertTo-Json -InputObject $payload -Depth 4 -Compress)
+}
+
+Write-Output '{"ready":true}'
+$lastFp = ''
+$ticksSinceOcr = 0
+$stdin = [Console]::In
+$pendingRead = $stdin.ReadLineAsync()
+
+try {
+  while ($true) {
+    $forceScan = $false
+    if ($pendingRead.IsCompleted) {
+      $cmd = $pendingRead.Result
+      if ($null -eq $cmd -or $cmd -eq 'EXIT') { break }
+      if ($cmd -eq 'SCAN') { $forceScan = $true }
+      $pendingRead = $stdin.ReadLineAsync()
+    }
+
+    try {
+      $gfx.CopyFromScreen($cropX, $cropY, 0, 0, $sizeObj)
+      $fp = Get-Fingerprint $bmp
+      $ticksSinceOcr++
+
+      # Trigger OCR immediately on any visual change, or force scan, or periodic safety check every ~2.4s
+      if ($forceScan -or ($fp -ne $lastFp) -or ($ticksSinceOcr -ge 12)) {
+        $lastFp = $fp
+        $ticksSinceOcr = 0
+        Run-OcrFrame $bmp
+      }
+    } catch {
+      # Skip transient screen lock / UAC frames
+    }
+
+    Start-Sleep -Milliseconds 200
+  }
 } finally {
-  $fs.Dispose()
+  $gfx.Dispose()
+  $bmp.Dispose()
 }
 `
 
-let cachedScriptPath: string | null = null
+function normalizeChinese(text: string): string {
+  return text
+    .replace(/[\s·•\-_—:：,，.。!！?？()（）【】[\]「」"'`~～0-9a-zA-Z]/g, '')
+    .trim()
+}
 
-function ensureOcrScript(): string {
-  if (cachedScriptPath && fs.existsSync(cachedScriptPath)) {
-    return cachedScriptPath
+function bigrams(s: string): Set<string> {
+  const set = new Set<string>()
+  for (let i = 0; i < s.length - 1; i++) {
+    set.add(s.slice(i, i + 2))
+  }
+  return set
+}
+
+function diceSimilarity(a: string, b: string): number {
+  if (!a || !b) return 0
+  if (a === b) return 1
+  if (a.length < 2 || b.length < 2) return 0
+  const ba = bigrams(a)
+  const bb = bigrams(b)
+  let inter = 0
+  for (const g of ba) {
+    if (bb.has(g)) inter++
+  }
+  return (2 * inter) / (ba.size + bb.size)
+}
+
+export function matchChunksToCardBadges(
+  chunks: OcrChunk[],
+  ratings: ChampionAugmentRating[]
+): CardBadgeItem[] {
+  if (chunks.length === 0 || ratings.length === 0) return []
+
+  const preparedRatings = ratings
+    .map((r) => ({ rating: r, cleanName: normalizeChinese(r.name) }))
+    .filter((x) => x.cleanName.length >= 2)
+
+  interface Candidate {
+    rating: ChampionAugmentRating
+    chunk: OcrChunk
+    confidence: number
+  }
+
+  const candidates: Candidate[] = []
+
+  for (const chunk of chunks) {
+    const cleanChunk = normalizeChinese(chunk.text)
+    if (cleanChunk.length < 2 || cleanChunk.length > 14) continue
+
+    let best: { rating: ChampionAugmentRating; score: number } | null = null
+
+    for (const entry of preparedRatings) {
+      const target = entry.cleanName
+      let score = 0
+
+      if (cleanChunk === target) {
+        score = 1.0
+      } else if (
+        cleanChunk.includes(target) &&
+        target.length >= 3 &&
+        cleanChunk.length <= target.length + 3
+      ) {
+        score = 0.92
+      } else if (
+        target.includes(cleanChunk) &&
+        cleanChunk.length >= 3 &&
+        target.length <= cleanChunk.length + 2
+      ) {
+        score = 0.84
+      } else if (Math.abs(cleanChunk.length - target.length) <= 2) {
+        score = diceSimilarity(cleanChunk, target)
+      }
+
+      if (score >= 0.72 && (!best || score > best.score)) {
+        best = { rating: entry.rating, score }
+      }
+    }
+
+    if (best) {
+      candidates.push({
+        rating: best.rating,
+        chunk,
+        confidence: best.score
+      })
+    }
+  }
+
+  if (candidates.length < 2) return []
+
+  // Find the dominant horizontal row of cards (titles sit within ±0.14 vertical band)
+  let bestRow: Candidate[] = []
+  for (const anchor of candidates) {
+    const row = candidates.filter((c) => Math.abs(c.chunk.yRatio - anchor.chunk.yRatio) <= 0.14)
+    if (row.length > bestRow.length) {
+      bestRow = row
+    }
+  }
+
+  if (bestRow.length < 2) return []
+
+  // Deduplicate by augmentId and horizontal proximity (keep highest confidence per card)
+  bestRow.sort((a, b) => b.confidence - a.confidence)
+  const deduped: Candidate[] = []
+  const seenIds = new Set<number>()
+
+  for (const cand of bestRow) {
+    if (seenIds.has(cand.rating.augmentId)) continue
+    const overlapsX = deduped.some(
+      (d) => Math.abs(d.chunk.xCenterRatio - cand.chunk.xCenterRatio) < 0.08
+    )
+    if (overlapsX) continue
+    seenIds.add(cand.rating.augmentId)
+    deduped.push(cand)
+  }
+
+  if (deduped.length < 2) return []
+
+  // Sort left-to-right (supports 2, 3, 4+ cards seamlessly)
+  deduped.sort((a, b) => a.chunk.xCenterRatio - b.chunk.xCenterRatio)
+
+  // Determine best tier among currently visible cards
+  const bestTier = Math.min(...deduped.map((d) => d.rating.tierNum))
+  const bestTierCandidates = deduped.filter((d) => d.rating.tierNum === bestTier)
+  let bestPlacement = Infinity
+  for (const c of bestTierCandidates) {
+    if (c.rating.avgPlacement !== undefined && c.rating.avgPlacement < bestPlacement) {
+      bestPlacement = c.rating.avgPlacement
+    }
+  }
+
+  return deduped.map(({ rating, chunk }) => {
+    const isBest =
+      rating.tierNum === bestTier &&
+      (bestPlacement === Infinity ||
+        rating.avgPlacement === undefined ||
+        rating.avgPlacement <= bestPlacement + 0.05)
+
+    return {
+      augmentId: rating.augmentId,
+      name: rating.name,
+      grade: rating.grade,
+      gradeLabel: rating.gradeLabel,
+      tierNum: rating.tierNum,
+      rarity: rating.rarity,
+      isBest,
+      xCenterRatio: chunk.xCenterRatio,
+      yRatio: chunk.yRatio,
+      wRatio: chunk.wRatio,
+      hRatio: chunk.hRatio,
+      avgPlacement: rating.avgPlacement,
+      personalGames: rating.personalGames,
+      personalWinRate: rating.personalWinRate
+    }
+  })
+}
+
+let cachedWatchScriptPath: string | null = null
+
+function ensureWatchScript(): string {
+  if (cachedWatchScriptPath && fs.existsSync(cachedWatchScriptPath)) {
+    return cachedWatchScriptPath
   }
   const dir = path.join(os.tmpdir(), 'HexLens-OCR')
   fs.mkdirSync(dir, { recursive: true })
-  const scriptFile = path.join(dir, 'win-ocr-v2.ps1')
-  fs.writeFileSync(scriptFile, OCR_POWERSHELL_SCRIPT, 'utf-8')
-  cachedScriptPath = scriptFile
+  const scriptFile = path.join(dir, 'watch-ocr-v3.ps1')
+  fs.writeFileSync(scriptFile, WATCHER_POWERSHELL_SCRIPT, 'utf-8')
+  cachedWatchScriptPath = scriptFile
   return scriptFile
 }
 
-export async function runWindowsOcr(imagePath: string): Promise<OcrSlotLine[]> {
-  if (process.platform !== 'win32') return []
-  const scriptFile = ensureOcrScript()
-  const { stdout } = await execFileAsync(
-    'powershell.exe',
-    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptFile, imagePath],
-    { timeout: 6500, windowsHide: true, maxBuffer: 2 * 1024 * 1024 }
-  )
+export class PersistentOcrWatcher extends EventEmitter {
+  private proc: ChildProcessWithoutNullStreams | null = null
+  private running = false
 
-  const trimmed = stdout.trim()
-  if (!trimmed) return []
-  try {
-    const parsed = JSON.parse(trimmed) as OcrSlotLine | OcrSlotLine[]
-    return Array.isArray(parsed) ? parsed : [parsed]
-  } catch {
-    return []
-  }
-}
-
-export async function scanScreenAugmentCards(
-  ratings: ChampionAugmentRating[]
-): Promise<{ slots: DetectedAugmentSlot[]; rawLines: string[] }> {
-  const primary = screen.getPrimaryDisplay()
-  const targetWidth = Math.min(1920, Math.round(primary.size.width * primary.scaleFactor))
-  const targetHeight = Math.min(1080, Math.round(primary.size.height * primary.scaleFactor))
-
-  const sources = await desktopCapturer.getSources({
-    types: ['screen'],
-    thumbnailSize: { width: targetWidth, height: targetHeight }
-  })
-
-  const screenSource =
-    sources.find((s) => s.display_id === String(primary.id)) ?? sources[0]
-
-  if (!screenSource || screenSource.thumbnail.isEmpty()) {
-    throw new Error('无法截取当前屏幕画面（若游戏为独占全屏，请改为无边框窗口模式）')
+  public isRunning(): boolean {
+    return this.running && this.proc !== null
   }
 
-  const fullImg = screenSource.thumbnail
-  const imgSize = fullImg.getSize()
+  public start(): void {
+    if (process.platform !== 'win32') return
+    if (this.proc) return
 
-  // Crop the central band where LoL renders the 3 Hextech augment cards
-  const cropRect = {
-    x: Math.round(imgSize.width * 0.1),
-    y: Math.round(imgSize.height * 0.16),
-    width: Math.round(imgSize.width * 0.8),
-    height: Math.round(imgSize.height * 0.64)
-  }
-  const cropped = fullImg.crop(cropRect)
+    const scriptFile = ensureWatchScript()
+    this.running = true
 
-  const tempDir = path.join(os.tmpdir(), 'HexLens-OCR')
-  fs.mkdirSync(tempDir, { recursive: true })
-  const imgPath = path.join(tempDir, `frame-${Date.now()}.png`)
-
-  try {
-    fs.writeFileSync(imgPath, cropped.toPNG())
-    const boxes = await runWindowsOcr(imgPath)
-
-    const leftLines: string[] = []
-    const centerLines: string[] = []
-    const rightLines: string[] = []
-
-    for (const box of boxes) {
-      const clean = box.text?.trim()
-      if (!clean) continue
-      if (box.slot === 'left') leftLines.push(clean)
-      else if (box.slot === 'center') centerLines.push(clean)
-      else rightLines.push(clean)
-    }
-
-    const leftMatch = matchAugmentRatingFromLines(leftLines, ratings)
-    const centerMatch = matchAugmentRatingFromLines(centerLines, ratings)
-    const rightMatch = matchAugmentRatingFromLines(rightLines, ratings)
-
-    const slots: DetectedAugmentSlot[] = [
+    const child = spawn(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptFile],
       {
-        slot: 'left',
-        slotLabel: '左侧海克斯',
-        rawText: leftMatch.matchedLine || leftLines.slice(0, 2).join(' '),
-        confidence: leftMatch.confidence,
-        rating: leftMatch.rating,
-        isBest: false
-      },
-      {
-        slot: 'center',
-        slotLabel: '中间海克斯',
-        rawText: centerMatch.matchedLine || centerLines.slice(0, 2).join(' '),
-        confidence: centerMatch.confidence,
-        rating: centerMatch.rating,
-        isBest: false
-      },
-      {
-        slot: 'right',
-        slotLabel: '右侧海克斯',
-        rawText: rightMatch.matchedLine || rightLines.slice(0, 2).join(' '),
-        confidence: rightMatch.confidence,
-        rating: rightMatch.rating,
-        isBest: false
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true
       }
-    ]
+    )
 
-    const matchedTiers = slots
-      .map((s) => s.rating?.tierNum)
-      .filter((t): t is 1 | 2 | 3 | 4 | 5 => t !== undefined)
+    this.proc = child
 
-    if (matchedTiers.length > 0) {
-      const bestTier = Math.min(...matchedTiers)
-      for (const s of slots) {
-        if (s.rating?.tierNum === bestTier) {
-          s.isBest = true
+    const rl = readline.createInterface({ input: child.stdout })
+    rl.on('line', (line) => {
+      const trimmed = line.trim()
+      if (!trimmed.startsWith('{')) return
+      try {
+        const parsed = JSON.parse(trimmed) as Partial<WorkerFrameEvent> & {
+          ready?: boolean
+          error?: string
         }
+        if (parsed.ready) {
+          this.emit('ready')
+        } else if (parsed.error) {
+          this.emit('error', new Error(parsed.error))
+        } else if (Array.isArray(parsed.chunks)) {
+          this.emit('frame', {
+            ms: Number(parsed.ms ?? 0),
+            chunks: parsed.chunks
+          } as WorkerFrameEvent)
+        }
+      } catch {
+        // ignore non-json line
       }
-    }
+    })
 
-    return {
-      slots,
-      rawLines: boxes.map((b) => b.text).filter(Boolean).slice(0, 30)
+    child.on('exit', () => {
+      rl.close()
+      if (this.proc === child) {
+        this.proc = null
+        this.running = false
+        this.emit('stopped')
+      }
+    })
+  }
+
+  public forceScan(): void {
+    if (!this.proc || this.proc.killed) {
+      this.start()
+      return
     }
-  } finally {
     try {
-      if (fs.existsSync(imgPath)) fs.unlinkSync(imgPath)
+      this.proc.stdin.write('SCAN\n')
     } catch {
       // ignore
     }
+  }
+
+  public stop(): void {
+    this.running = false
+    if (!this.proc) return
+    const target = this.proc
+    this.proc = null
+    try {
+      target.stdin.write('EXIT\n')
+    } catch {
+      // ignore
+    }
+    setTimeout(() => {
+      if (!target.killed) {
+        try {
+          target.kill()
+        } catch {
+          // ignore
+        }
+      }
+    }, 300)
   }
 }

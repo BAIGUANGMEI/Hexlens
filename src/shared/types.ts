@@ -18,6 +18,7 @@ export interface AppSettings {
   minimizeToTray: boolean
   globalShortcut: string
   overlayShortcut: string
+  autoOverlay: boolean
   density: UiDensity
   windowBounds?: WindowBounds
 }
@@ -376,25 +377,37 @@ export interface ChampionAugmentGuide {
   source: 'remote' | 'fallback'
 }
 
-export interface DetectedAugmentSlot {
-  slot: 'left' | 'center' | 'right'
-  slotLabel: string
-  rawText: string
-  confidence: number
-  rating: ChampionAugmentRating | null
+export interface CardBadgeItem {
+  augmentId: number
+  name: string
+  grade: AugmentTierGrade
+  gradeLabel: string
+  tierNum: 1 | 2 | 3 | 4 | 5
+  rarity: AugmentRarity
   isBest: boolean
+  xCenterRatio: number
+  yRatio: number
+  wRatio: number
+  hRatio: number
+  avgPlacement?: number
+  personalGames?: number
+  personalWinRate?: number
 }
 
-export interface OverlayScanResult {
+export interface OverlayHudPayload {
+  visible: boolean
   championId: number | null
   championName: string
-  championIconUrl: string
   mode: AugmentAdvisorMode
-  patch: string
-  scannedAt: number
-  slots: DetectedAugmentSlot[]
-  rawLines: string[]
-  topRecommended: ChampionAugmentRating[]
-  allRatings: ChampionAugmentRating[]
-  error: string | null
+  badges: CardBadgeItem[]
+  updatedAt: number
+}
+
+export interface OverlayWatcherStatus {
+  running: boolean
+  championId: number | null
+  championName: string
+  mode: AugmentAdvisorMode
+  detectedCount: number
+  lastScanMs: number
 }

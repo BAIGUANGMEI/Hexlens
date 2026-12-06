@@ -8,6 +8,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   minimizeToTray: true,
   globalShortcut: 'Alt+H',
   overlayShortcut: 'Alt+A',
+  autoOverlay: true,
   density: 'comfortable'
 }
 

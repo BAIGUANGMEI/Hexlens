@@ -1,0 +1,202 @@
+import { EventEmitter } from 'events'
+import type {
+  AugmentAdvisorMode,
+  ChampionAugmentGuide,
+  OverlayWatcherStatus
+} from '@shared/types'
+import type { LcuConnector } from '../lcu/connector'
+import type { MetadataManager } from '../assets/metadata'
+import type { AugmentAdvisorService } from './advisor'
+import type { OverlayWindowManager } from '../overlay'
+import { detectActiveChampion } from '../lcu/liveClient'
+import { matchChunksToCardBadges, PersistentOcrWatcher } from './screenOcr'
+
+export class LiveAugmentOverlayController extends EventEmitter {
+  private ocrWatcher = new PersistentOcrWatcher()
+  private champPollTimer: NodeJS.Timeout | null = null
+  private activeGuide: ChampionAugmentGuide | null = null
+  private activeMode: AugmentAdvisorMode = 'hex-aram'
+  private emptyStreak = 0
+  private lastScanMs = 0
+  private detectedCount = 0
+  private lastBadgesSignature = ''
+  private enabled = true
+
+  constructor(
+    private readonly connector: LcuConnector,
+    private readonly metadataManager: MetadataManager,
+    private readonly advisor: AugmentAdvisorService,
+    private readonly overlay: OverlayWindowManager,
+    private readonly getTrackedPuuid: () => string | null
+  ) {
+    super()
+
+    this.ocrWatcher.on('frame', (frame: { ms: number; chunks: Parameters<typeof matchChunksToCardBadges>[0] }) => {
+      this.handleOcrFrame(frame.ms, frame.chunks)
+    })
+
+    this.ocrWatcher.on('stopped', () => {
+      this.overlay.hide()
+      this.detectedCount = 0
+      this.emitStatus()
+    })
+  }
+
+  public setEnabled(enabled: boolean): void {
+    this.enabled = enabled
+    if (!enabled) {
+      this.stop()
+    } else {
+      const phase = this.connector.getStatus().gameflowPhase
+      if (phase === 'InProgress' || phase === 'GameStart' || phase === 'Reconnect') {
+        void this.start()
+      }
+    }
+    this.emitStatus()
+  }
+
+  public getStatus(): OverlayWatcherStatus {
+    return {
+      running: this.ocrWatcher.isRunning(),
+      championId: this.activeGuide?.championId ?? null,
+      championName: this.activeGuide?.championName ?? '',
+      mode: this.activeMode,
+      detectedCount: this.detectedCount,
+      lastScanMs: this.lastScanMs
+    }
+  }
+
+  private emitStatus(): void {
+    this.emit('status-change', this.getStatus())
+  }
+
+  public onGameflowPhaseChange(phase: string): void {
+    if (!this.enabled) return
+    if (phase === 'InProgress' || phase === 'GameStart' || phase === 'Reconnect') {
+      void this.start()
+    } else {
+      this.stop()
+    }
+  }
+
+  public async start(overrideChampionId?: number | null, overrideMode?: AugmentAdvisorMode): Promise<void> {
+    if (overrideChampionId) {
+      const mode = overrideMode ?? this.activeMode
+      await this.loadChampionGuide(overrideChampionId, mode)
+    } else {
+      await this.resolveAndLoadActiveChampion()
+    }
+
+    if (!this.ocrWatcher.isRunning()) {
+      this.ocrWatcher.start()
+    }
+
+    if (!this.champPollTimer) {
+      this.champPollTimer = setInterval(() => {
+        if (!this.activeGuide) {
+          void this.resolveAndLoadActiveChampion()
+        }
+      }, 2500)
+    }
+
+    this.emitStatus()
+  }
+
+  public async forceScanNow(
+    overrideChampionId?: number | null,
+    overrideMode?: AugmentAdvisorMode
+  ): Promise<OverlayWatcherStatus> {
+    if (!this.ocrWatcher.isRunning()) {
+      await this.start(overrideChampionId, overrideMode)
+    } else if (overrideChampionId) {
+      await this.loadChampionGuide(overrideChampionId, overrideMode ?? this.activeMode)
+    } else if (!this.activeGuide) {
+      await this.resolveAndLoadActiveChampion()
+    }
+
+    this.lastBadgesSignature = ''
+    this.ocrWatcher.forceScan()
+    return this.getStatus()
+  }
+
+  public stop(): void {
+    if (this.champPollTimer) {
+      clearInterval(this.champPollTimer)
+      this.champPollTimer = null
+    }
+    this.ocrWatcher.stop()
+    this.overlay.hide()
+    this.activeGuide = null
+    this.emptyStreak = 0
+    this.detectedCount = 0
+    this.lastBadgesSignature = ''
+    this.emitStatus()
+  }
+
+  private async resolveAndLoadActiveChampion(): Promise<void> {
+    const metadata = this.metadataManager.getBundle()
+    const detected = await detectActiveChampion(this.connector, metadata, this.getTrackedPuuid())
+    if (detected.championId) {
+      await this.loadChampionGuide(detected.championId, detected.mode)
+    }
+  }
+
+  private async loadChampionGuide(
+    championId: number,
+    mode: AugmentAdvisorMode
+  ): Promise<void> {
+    this.activeMode = mode
+    const metadata = this.metadataManager.getBundle()
+    this.activeGuide = await this.advisor.getChampionGuide(
+      championId,
+      mode,
+      metadata,
+      this.getTrackedPuuid(),
+      false
+    )
+    this.emitStatus()
+  }
+
+  private handleOcrFrame(
+    ms: number,
+    chunks: Parameters<typeof matchChunksToCardBadges>[0]
+  ): void {
+    this.lastScanMs = ms
+    if (!this.activeGuide || this.activeGuide.augments.length === 0) return
+
+    const badges = matchChunksToCardBadges(chunks, this.activeGuide.augments)
+
+    if (badges.length >= 2) {
+      this.emptyStreak = 0
+      this.detectedCount = badges.length
+
+      // Build lightweight signature to avoid redundant IPC paints when cards haven't moved/changed
+      const sig = badges
+        .map((b) => `${b.augmentId}:${Math.round(b.xCenterRatio * 100)}:${Math.round(b.yRatio * 100)}:${b.isBest ? 1 : 0}`)
+        .join('|')
+
+      if (sig !== this.lastBadgesSignature) {
+        this.lastBadgesSignature = sig
+        this.overlay.updateHud({
+          visible: true,
+          championId: this.activeGuide.championId,
+          championName: this.activeGuide.championName,
+          mode: this.activeMode,
+          badges,
+          updatedAt: Date.now()
+        })
+        this.emitStatus()
+      }
+      return
+    }
+
+    // Wait 2 consecutive empty frames (~400ms) before hiding so reroll flip animations don't flicker
+    this.emptyStreak += 1
+    if (this.emptyStreak >= 2 && this.lastBadgesSignature !== '') {
+      this.lastBadgesSignature = ''
+      this.detectedCount = 0
+      this.overlay.hide()
+      this.emitStatus()
+    }
+  }
+}

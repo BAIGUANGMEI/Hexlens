@@ -240,9 +240,22 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 
         <div className="p-4 flex items-center justify-between gap-4">
           <div>
-            <div className="text-sm font-semibold text-slate-900">海克斯选卡识别悬浮窗快捷键</div>
+            <div className="text-sm font-semibold text-slate-900">对局中自动贴卡显示海克斯强度</div>
             <div className="text-xs text-slate-500 mt-0.5">
-              游戏内弹出 3 张海克斯选卡时按下，自动识别并提示每张卡对当前英雄的 S~D 强度。
+              进入海克斯大乱斗 / 斗魂竞技场后自动在 3 张或 4 张（城邦）海克斯卡片上方显示等级与「推荐」徽章，刷新时自动秒更新。
+            </div>
+          </div>
+          <ToggleSwitch
+            checked={settings.autoOverlay}
+            onChange={(val) => void onUpdateSettings({ autoOverlay: val })}
+          />
+        </div>
+
+        <div className="p-4 flex items-center justify-between gap-4">
+          <div>
+            <div className="text-sm font-semibold text-slate-900">强制重扫海克斯快捷键</div>
+            <div className="text-xs text-slate-500 mt-0.5">
+              按下可立即强制重新识别当前屏幕上的海克斯卡片（鼠标穿透，不挡点击）。
             </div>
           </div>
           <select

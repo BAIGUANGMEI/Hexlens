@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
-import { Crosshair, RefreshCw, ScanEye, Search, Sparkles } from 'lucide-react'
+import { Crosshair, Radio, RefreshCw, ScanEye, Search, Sparkles, Square } from 'lucide-react'
 import type {
   AppSettings,
   AugmentAdvisorMode,
@@ -7,6 +7,7 @@ import type {
   AugmentTierGrade,
   ChampionAugmentGuide,
   ChampionAugmentRating,
+  OverlayWatcherStatus,
   StaticMetadataBundle
 } from '@shared/types'
 import { PortalTooltip } from '../components/PortalTooltip'
@@ -69,7 +70,7 @@ export const AugmentAdvisorPage: React.FC<AugmentAdvisorPageProps> = ({ metadata
   const [detectedSource, setDetectedSource] = useState<string>('none')
   const [guide, setGuide] = useState<ChampionAugmentGuide | null>(null)
   const [loading, setLoading] = useState(false)
-  const [scanning, setScanning] = useState(false)
+  const [watcherStatus, setWatcherStatus] = useState<OverlayWatcherStatus | null>(null)
 
   const [champSearch, setChampSearch] = useState('')
   const [champMenuOpen, setChampMenuOpen] = useState(false)
@@ -120,6 +121,9 @@ export const AugmentAdvisorPage: React.FC<AugmentAdvisorPageProps> = ({ metadata
 
   useEffect(() => {
     void detectCurrent()
+    void window.hexlens.augment.getWatcherStatus().then(setWatcherStatus)
+    const off = window.hexlens.augment.onWatcherStatus(setWatcherStatus)
+    return () => off()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
@@ -135,12 +139,13 @@ export const AugmentAdvisorPage: React.FC<AugmentAdvisorPageProps> = ({ metadata
     void loadGuide(championId, nextMode, false)
   }
 
-  const handleScanOverlay = async (): Promise<void> => {
-    setScanning(true)
-    try {
-      await window.hexlens.augment.scanOverlay(championId, mode)
-    } finally {
-      setScanning(false)
+  const handleToggleWatcher = async (): Promise<void> => {
+    if (watcherStatus?.running) {
+      const st = await window.hexlens.augment.stopWatcher()
+      setWatcherStatus(st)
+    } else {
+      const st = await window.hexlens.augment.startWatcher(championId, mode)
+      setWatcherStatus(st)
     }
   }
 
@@ -202,13 +207,23 @@ export const AugmentAdvisorPage: React.FC<AugmentAdvisorPageProps> = ({ metadata
                     已自动识别当前对局英雄
                   </span>
                 )}
+                {watcherStatus?.running && (
+                  <span className="text-[11px] px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 font-medium inline-flex items-center gap-1">
+                    <Radio className="w-3 h-3 animate-pulse" />
+                    实时监听中
+                    {watcherStatus.lastScanMs > 0 ? ` · ${watcherStatus.lastScanMs}ms` : ''}
+                    {watcherStatus.detectedCount > 0
+                      ? ` · 已贴标 ${watcherStatus.detectedCount} 卡`
+                      : ''}
+                  </span>
+                )}
               </div>
               <p className="text-xs text-slate-500 mt-0.5">
-                游戏中弹出 3 张海克斯选卡时，按{' '}
+                对局中自动贴在 3 张 / 4 张（城邦）海克斯卡片上方显示 S~D 等级与「推荐」徽章，点刷新海克斯自动秒更新；也可按{' '}
                 <kbd className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 font-mono text-[11px] text-slate-700">
                   {settings.overlayShortcut || 'Alt+A'}
                 </kbd>{' '}
-                即可弹出悬浮提示条并自动识别左/中/右三张卡的 S~D 强度（推荐无边框窗口模式）。
+                强制重扫（需无边框窗口模式）。
               </p>
             </div>
           </div>
@@ -225,12 +240,24 @@ export const AugmentAdvisorPage: React.FC<AugmentAdvisorPageProps> = ({ metadata
 
             <button
               type="button"
-              disabled={scanning}
-              onClick={() => void handleScanOverlay()}
-              className="px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-xs font-medium text-white inline-flex items-center gap-1.5 transition-colors disabled:opacity-50"
+              onClick={() => void handleToggleWatcher()}
+              className={`px-3.5 py-2 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition-colors ${
+                watcherStatus?.running
+                  ? 'bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200'
+                  : 'bg-blue-600 hover:bg-blue-700 text-white'
+              }`}
             >
-              <ScanEye className={`w-3.5 h-3.5 ${scanning ? 'animate-pulse' : ''}`} />
-              <span>{scanning ? '正在识别...' : '立即呼出悬浮提示'}</span>
+              {watcherStatus?.running ? (
+                <>
+                  <Square className="w-3 h-3" />
+                  <span>停止实时贴标</span>
+                </>
+              ) : (
+                <>
+                  <ScanEye className="w-3.5 h-3.5" />
+                  <span>开启实时贴标</span>
+                </>
+              )}
             </button>
           </div>
         </div>
