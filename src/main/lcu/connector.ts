@@ -227,7 +227,7 @@ export class LcuConnector extends EventEmitter {
   }
 
   public request<T = unknown>(
-    method: 'GET' | 'POST' | 'PUT' | 'DELETE',
+    method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
     path: string,
     body?: unknown
   ): Promise<LcuResponse<T>> {

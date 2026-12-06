@@ -479,6 +479,85 @@ function diceSimilarity(a: string, b: string): number {
   return (2 * inter) / (ba.size + bb.size)
 }
 
+function lcsSimilarity(a: string, b: string): number {
+  if (!a || !b) return 0
+  if (a === b) return 1
+  const m = a.length
+  const n = b.length
+  if (Math.abs(m - n) > 4) return 0
+  const dp = new Uint16Array(n + 1)
+  for (let i = 1; i <= m; i++) {
+    let prev = 0
+    for (let j = 1; j <= n; j++) {
+      const tmp = dp[j]
+      if (a.charCodeAt(i - 1) === b.charCodeAt(j - 1)) {
+        dp[j] = prev + 1
+      } else if (dp[j - 1] > dp[j]) {
+        dp[j] = dp[j - 1]
+      }
+      prev = tmp
+    }
+  }
+  return (2 * dp[n]) / (m + n)
+}
+
+/**
+ * Build synthetic merged title chunks for long augment names that RapidOCR splits across
+ * two adjacent horizontal boxes (e.g. "鼓声暴起" + "低音轰鸣") or wraps across 2 stacked lines
+ * (e.g. "任务：沃格勒特的" + "巫师帽").
+ */
+function expandChunksWithTitleMerges(chunks: OcrChunk[]): OcrChunk[] {
+  const result: OcrChunk[] = [...chunks]
+  const titleBand = chunks.filter(
+    (c) => c.yRatio >= 0.28 && c.yRatio <= 0.56 && normalizeTitle(c.text).length <= 14
+  )
+
+  for (let i = 0; i < titleBand.length; i++) {
+    const a = titleBand[i]
+    for (let j = i + 1; j < titleBand.length; j++) {
+      const b = titleBand[j]
+      const dy = Math.abs(a.yRatio - b.yRatio)
+      const dx = Math.abs(a.xCenterRatio - b.xCenterRatio)
+
+      // Case 1: Same horizontal row, closely adjacent (split by space/colon)
+      if (dy <= 0.018 && dx <= 0.14) {
+        const left = a.xCenterRatio <= b.xCenterRatio ? a : b
+        const right = left === a ? b : a
+        const leftRightEdge = left.xCenterRatio + left.wRatio / 2
+        const rightLeftEdge = right.xCenterRatio - right.wRatio / 2
+        if (rightLeftEdge - leftRightEdge <= 0.035) {
+          const x1 = left.xCenterRatio - left.wRatio / 2
+          const x2 = right.xCenterRatio + right.wRatio / 2
+          result.push({
+            text: `${left.text}${right.text}`,
+            xCenterRatio: Number(((x1 + x2) / 2).toFixed(4)),
+            yRatio: Math.min(left.yRatio, right.yRatio),
+            wRatio: Number(Math.max(0.01, x2 - x1).toFixed(4)),
+            hRatio: Math.max(left.hRatio, right.hRatio)
+          })
+        }
+      }
+
+      // Case 2: Vertically stacked 2-line wrapped title inside the same card column
+      if (dx <= 0.055 && dy >= 0.012 && dy <= 0.052) {
+        const top = a.yRatio <= b.yRatio ? a : b
+        const bot = top === a ? b : a
+        if (normalizeTitle(top.text).length <= 10 && normalizeTitle(bot.text).length <= 10) {
+          result.push({
+            text: `${top.text}${bot.text}`,
+            xCenterRatio: Number(((top.xCenterRatio + bot.xCenterRatio) / 2).toFixed(4)),
+            yRatio: top.yRatio,
+            wRatio: Math.max(top.wRatio, bot.wRatio),
+            hRatio: Number((bot.yRatio - top.yRatio + bot.hRatio).toFixed(4))
+          })
+        }
+      }
+    }
+  }
+
+  return result
+}
+
 interface PreparedRating {
   rating: ChampionAugmentRating
   cleanName: string
@@ -521,12 +600,13 @@ export function matchChunksToCardBadges(
     })
     .filter((x) => x.cleanName.length >= 2)
 
-  // --- Stage 1: Direct Title Matching ---
+  // --- Stage 1: Direct Title Matching (including merged 2-part / 2-line long titles) ---
+  const expandedChunks = expandChunksWithTitleMerges(chunks)
   const titleCandidates: CardCandidate[] = []
 
-  for (const chunk of chunks) {
+  for (const chunk of expandedChunks) {
     const cleanChunk = normalizeTitle(chunk.text)
-    if (cleanChunk.length < 2 || cleanChunk.length > 16) continue
+    if (cleanChunk.length < 2 || cleanChunk.length > 22) continue
 
     let best: { rating: ChampionAugmentRating; score: number } | null = null
 
@@ -539,20 +619,24 @@ export function matchChunksToCardBadges(
       } else if (
         cleanChunk.includes(target) &&
         target.length >= 2 &&
-        cleanChunk.length <= target.length + 3
+        cleanChunk.length <= target.length + 4
       ) {
         score = 0.92
       } else if (
         target.includes(cleanChunk) &&
         cleanChunk.length >= 3 &&
-        target.length <= cleanChunk.length + 2
+        target.length <= cleanChunk.length + 3
       ) {
         score = 0.84
-      } else if (Math.abs(cleanChunk.length - target.length) <= 2) {
-        score = diceSimilarity(cleanChunk, target)
+      } else if (Math.abs(cleanChunk.length - target.length) <= 3) {
+        const dice = diceSimilarity(cleanChunk, target)
+        // LCS handles 1-2 single-character OCR typos in long Chinese names (e.g. 深红钻蓝闪光 vs 深红钴蓝闪光)
+        const lcs =
+          target.length >= 4 && cleanChunk.length >= 4 ? lcsSimilarity(cleanChunk, target) : 0
+        score = Math.max(dice, lcs >= 0.74 ? lcs * 0.96 : 0)
       }
 
-      if (score >= 0.7 && (!best || score > best.score)) {
+      if (score >= 0.68 && (!best || score > best.score)) {
         best = { rating: entry.rating, score }
       }
     }
@@ -689,8 +773,11 @@ export function matchChunksToCardBadges(
 
   deduped.sort((a, b) => a.xCenterRatio - b.xCenterRatio)
 
-  const bestTier = Math.min(...deduped.map((d) => d.rating.tierNum))
-  const bestTierCandidates = deduped.filter((d) => d.rating.tierNum === bestTier)
+  // Prefer Blitz-rated augments over unrated ('待定') fallbacks when highlighting 👑 推荐
+  const ratedPool = deduped.filter((d) => d.rating.gradeLabel !== '待定')
+  const bestPool = ratedPool.length > 0 ? ratedPool : deduped
+  const bestTier = Math.min(...bestPool.map((d) => d.rating.tierNum))
+  const bestTierCandidates = bestPool.filter((d) => d.rating.tierNum === bestTier)
   let bestPlacement = Infinity
   for (const c of bestTierCandidates) {
     if (c.rating.avgPlacement !== undefined && c.rating.avgPlacement < bestPlacement) {
@@ -700,7 +787,9 @@ export function matchChunksToCardBadges(
 
   return deduped.map((item) => {
     const { rating } = item
+    const eligibleForBest = ratedPool.length === 0 || rating.gradeLabel !== '待定'
     const isBest =
+      eligibleForBest &&
       rating.tierNum === bestTier &&
       (bestPlacement === Infinity ||
         rating.avgPlacement === undefined ||

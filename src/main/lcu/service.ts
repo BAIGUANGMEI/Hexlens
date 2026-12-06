@@ -282,6 +282,38 @@ export class LcuService {
     }
   }
 
+  public async pickOrLockChampion(
+    actionId: number,
+    championId: number,
+    completed: boolean
+  ): Promise<boolean> {
+    try {
+      const res = await this.connector.request(
+        'PATCH',
+        `/lol-champ-select/v1/session/actions/${actionId}`,
+        { championId, completed }
+      )
+      return res.status >= 200 && res.status < 300
+    } catch {
+      return false
+    }
+  }
+
+  public async getPickableChampionIds(): Promise<number[]> {
+    try {
+      const res = await this.connector.request<number[]>(
+        'GET',
+        '/lol-champ-select/v1/pickable-champion-ids'
+      )
+      if (res.status >= 200 && res.status < 300 && Array.isArray(res.data)) {
+        return res.data
+      }
+    } catch {
+      // ignore
+    }
+    return []
+  }
+
   public async getCurrentSummoner(): Promise<SummonerProfile> {
     const res = await this.connector.request<RawSummoner>('GET', '/lol-summoner/v1/current-summoner')
     if (res.status < 200 || res.status >= 300 || !res.data?.puuid) {

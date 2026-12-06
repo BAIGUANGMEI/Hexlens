@@ -2,6 +2,8 @@ import { contextBridge, ipcRenderer } from 'electron'
 import type {
   AppSettings,
   AugmentAdvisorMode,
+  ChampSnipeConfig,
+  ChampSnipeResultEvent,
   ChampionAugmentGuide,
   ChampionDrilldown,
   LcuConnectionState,
@@ -97,7 +99,22 @@ const hexlensApi = {
   live: {
     getSnapshot: (): Promise<LiveSessionSnapshot> => ipcRenderer.invoke('live:getSnapshot'),
     swapBenchChampion: (championId: number): Promise<boolean> =>
-      ipcRenderer.invoke('live:swapBenchChampion', championId)
+      ipcRenderer.invoke('live:swapBenchChampion', championId),
+    getSnipeConfig: (): Promise<ChampSnipeConfig> => ipcRenderer.invoke('snipe:get'),
+    updateSnipeConfig: (config: ChampSnipeConfig): Promise<ChampSnipeConfig> =>
+      ipcRenderer.invoke('snipe:update', config),
+    onSnipeConfig: (callback: (config: ChampSnipeConfig) => void): (() => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, cfg: ChampSnipeConfig): void =>
+        callback(cfg)
+      ipcRenderer.on('event:snipe-config', listener)
+      return () => ipcRenderer.removeListener('event:snipe-config', listener)
+    },
+    onSnipeResult: (callback: (evt: ChampSnipeResultEvent) => void): (() => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, evt: ChampSnipeResultEvent): void =>
+        callback(evt)
+      ipcRenderer.on('event:snipe-result', listener)
+      return () => ipcRenderer.removeListener('event:snipe-result', listener)
+    }
   },
   analytics: {
     get: (

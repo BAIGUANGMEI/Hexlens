@@ -206,7 +206,47 @@ export class AugmentAdvisorService {
       baseGuide = this.buildFallbackGuide(championId, mode, metadata)
     }
 
-    return this.attachPersonalStats(baseGuide, trackedPuuid)
+    const completeGuide = this.ensureAllMetadataAugments(baseGuide, metadata)
+    return this.attachPersonalStats(completeGuide, trackedPuuid)
+  }
+
+  /**
+   * Ensure every known official augment from CommunityDragon metadata is present in the guide
+   * (even when Blitz lacks champion-specific samples, e.g. augment 3088 "深红钴蓝闪光" on Yasuo),
+   * so in-game OCR recognition never drops valid cards.
+   */
+  private ensureAllMetadataAugments(
+    guide: ChampionAugmentGuide,
+    metadata: StaticMetadataBundle
+  ): ChampionAugmentGuide {
+    const existingIds = new Set(guide.augments.map((a) => a.augmentId))
+    const existingNames = new Set(guide.augments.map((a) => normalizeChinese(a.name)))
+    const extras: ChampionAugmentRating[] = []
+
+    for (const meta of Object.values(metadata.augments)) {
+      if (!meta.name || meta.name.startsWith('海克斯符文 #')) continue
+      if (existingIds.has(meta.id)) continue
+      const norm = normalizeChinese(meta.name)
+      if (!norm || existingNames.has(norm)) continue
+      existingIds.add(meta.id)
+      existingNames.add(norm)
+      extras.push({
+        augmentId: meta.id,
+        name: meta.name,
+        description: meta.description || '暂无详细描述',
+        rarity: meta.rarity,
+        iconUrl: meta.iconUrl,
+        tierNum: 3,
+        grade: 'B',
+        gradeLabel: '待定'
+      })
+    }
+
+    if (extras.length === 0) return guide
+    return {
+      ...guide,
+      augments: [...guide.augments, ...extras]
+    }
   }
 
   private async fetchRemoteGuide(

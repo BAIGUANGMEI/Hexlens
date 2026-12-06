@@ -12,6 +12,21 @@ export interface WindowBounds {
   isMaximized?: boolean
 }
 
+export interface ChampSnipeConfig {
+  enabled: boolean
+  championIds: number[]
+  autoLock: boolean
+  benchSnipe: boolean
+  disableAfterSuccess: boolean
+}
+
+export interface ChampSnipeResultEvent {
+  championId: number
+  championName: string
+  mode: 'pick' | 'lock' | 'bench'
+  timestamp: number
+}
+
 export interface AppSettings {
   autoAccept: boolean
   autoSwitchChampSelect: boolean
@@ -21,6 +36,7 @@ export interface AppSettings {
   autoOverlay: boolean
   density: UiDensity
   windowBounds?: WindowBounds
+  champSnipe?: ChampSnipeConfig
 }
 
 export interface LcuConnectionState {

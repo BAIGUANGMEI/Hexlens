@@ -13,10 +13,13 @@ import { LiveAugmentOverlayController } from './augments/liveWatcher'
 import { OverlayWindowManager } from './overlay'
 import { HiddenMmrEngine } from './mmr/engine'
 import { TeamCompAdvisor } from './comp/advisor'
+import { ChampSelectSnipeEngine } from './lcu/snipe'
 import { classifyQueue } from '@shared/queues'
 import type {
   AppSettings,
   AugmentAdvisorMode,
+  ChampSnipeConfig,
+  ChampSnipeResultEvent,
   ChampionAugmentGuide,
   ChampionDrilldown,
   LcuConnectionState,
@@ -44,6 +47,7 @@ let overlayManager: OverlayWindowManager
 let liveOverlayController: LiveAugmentOverlayController
 let mmrEngine: HiddenMmrEngine
 let compAdvisor: TeamCompAdvisor
+let snipeEngine: ChampSelectSnipeEngine
 
 let lastTrackedPuuid: string | null = null
 let lastAdvisorChampionId: number | null = null
@@ -595,6 +599,15 @@ function registerIpcHandlers(): void {
     shell.showItemInFolder(db.getPath())
   })
 
+  ipcMain.handle('snipe:get', () => snipeEngine.getConfig())
+  ipcMain.handle('snipe:update', (_event, next: ChampSnipeConfig) => {
+    snipeEngine.setConfig(next)
+    const clean = snipeEngine.getConfig()
+    settingsStore.update({ champSnipe: clean })
+    sendToRenderer('event:snipe-config', clean)
+    return clean
+  })
+
   ipcMain.handle('updater:getState', () => updater.getState())
   ipcMain.handle('updater:check', () => updater.checkForUpdates(false))
   ipcMain.handle('updater:downloadAndInstall', () => updater.downloadAndInstall())
@@ -752,6 +765,7 @@ app.whenReady().then(async () => {
 
     connector = new LcuConnector()
     lcuService = new LcuService(connector, db)
+    snipeEngine = new ChampSelectSnipeEngine(connector, lcuService, metadataManager)
     augmentAdvisor = new AugmentAdvisorService(userDataDir, db)
     overlayManager = new OverlayWindowManager()
     liveOverlayController = new LiveAugmentOverlayController(
@@ -799,6 +813,21 @@ app.whenReady().then(async () => {
     })
 
     const initialSettings = settingsStore.get()
+    if (initialSettings.champSnipe) {
+      snipeEngine.setConfig(initialSettings.champSnipe)
+    }
+    snipeEngine.on('config-changed', (cfg: ChampSnipeConfig) => {
+      settingsStore.update({ champSnipe: cfg })
+      sendToRenderer('event:snipe-config', cfg)
+    })
+    snipeEngine.on('sniped', (evt: ChampSnipeResultEvent) => {
+      const actionLabel =
+        evt.mode === 'bench' ? '从板凳席秒抢' : evt.mode === 'lock' ? '极速秒锁' : '已秒选'
+      sendToRenderer('event:snipe-result', evt)
+      sendToRenderer('event:toast', `⚡ ${actionLabel}「${evt.championName}」`)
+      sendToRenderer('event:live-session-updated')
+    })
+
     liveOverlayController.setEnabled(initialSettings.autoOverlay)
     trayManager.init(
       initialSettings.autoAccept,
@@ -812,14 +841,17 @@ app.whenReady().then(async () => {
       pushStatusToRenderer()
       if (st.connected) {
         liveOverlayController.onGameflowPhaseChange(st.gameflowPhase)
+        snipeEngine.onGameflowPhase(st.gameflowPhase)
       } else {
         liveOverlayController.stop()
+        snipeEngine.onGameflowPhase('None')
       }
     })
 
     connector.on('gameflow-change', (phase: string) => {
       pushStatusToRenderer()
       liveOverlayController.onGameflowPhaseChange(phase)
+      snipeEngine.onGameflowPhase(phase)
       const currentSettings = settingsStore.get()
 
       if (phase === 'ReadyCheck' && currentSettings.autoAccept) {
@@ -850,7 +882,9 @@ app.whenReady().then(async () => {
     })
 
     let champSelectDebounce: NodeJS.Timeout | null = null
-    connector.on('champ-select-change', () => {
+    connector.on('champ-select-change', (payload: { data?: unknown } | undefined) => {
+      // Zero-debounce trigger for instant champion snipe / bench swap
+      snipeEngine.onWsSessionPayload(payload?.data)
       if (champSelectDebounce) clearTimeout(champSelectDebounce)
       champSelectDebounce = setTimeout(() => {
         sendToRenderer('event:live-session-updated')
@@ -875,6 +909,7 @@ app.whenReady().then(async () => {
 
 app.on('will-quit', () => {
   globalShortcut.unregisterAll()
+  snipeEngine?.dispose()
   liveOverlayController?.dispose()
   overlayManager?.destroy()
   trayManager?.destroy()
@@ -883,6 +918,7 @@ app.on('will-quit', () => {
 app.on('before-quit', () => {
   isQuitting = true
   if (endOfGameSyncTimer) clearTimeout(endOfGameSyncTimer)
+  snipeEngine?.dispose()
   liveOverlayController?.dispose()
   connector?.stop()
   db?.close()

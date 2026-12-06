@@ -2,6 +2,14 @@ import fs from 'fs'
 import path from 'path'
 import type { AppSettings, WindowBounds } from '@shared/types'
 
+const DEFAULT_SNIPE = {
+  enabled: false,
+  championIds: [] as number[],
+  autoLock: true,
+  benchSnipe: true,
+  disableAfterSuccess: true
+}
+
 const DEFAULT_SETTINGS: AppSettings = {
   autoAccept: false,
   autoSwitchChampSelect: true,
@@ -9,7 +17,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   globalShortcut: 'Alt+H',
   overlayShortcut: 'Alt+A',
   autoOverlay: true,
-  density: 'comfortable'
+  density: 'comfortable',
+  champSnipe: { ...DEFAULT_SNIPE }
 }
 
 export class SettingsStore {
