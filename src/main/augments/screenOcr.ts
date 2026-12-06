@@ -21,20 +21,24 @@ export interface GameScreenRect {
   h: number
 }
 
-export interface WorkerFrameEvent {
-  ms: number
-  chunks: OcrChunk[]
+export interface WorkerStateEvent {
+  active: boolean
   gameRect?: GameScreenRect
-  inactive?: boolean
   inactiveReason?: string
-  blackFrame?: boolean
 }
 
-const WATCHER_POWERSHELL_SCRIPT = `
+export interface WorkerOcrEvent {
+  ms: number
+  seq: number
+  chunks: OcrChunk[]
+}
+
+const OCR_ENGINE_POWERSHELL_SCRIPT = `
 param(
   [int]$ParentPid = 0,
-  [string]$ForceFile = '',
   [string]$OverlayStateFile = '',
+  [string]$FramePngFile = '',
+  [string]$FrameTriggerFile = '',
   [string]$DebugLogFile = ''
 )
 $ErrorActionPreference = 'Stop'
@@ -49,7 +53,7 @@ function Write-DebugLog([string]$msg) {
 }
 
 if ($DebugLogFile) {
-  try { Set-Content -LiteralPath $DebugLogFile -Value "=== HexLens OCR v7 started $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" -Encoding UTF8 -ErrorAction SilentlyContinue } catch {}
+  try { Set-Content -LiteralPath $DebugLogFile -Value "=== HexLens OCR v8 (WGC/DXGI + WinRT) started $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" -Encoding UTF8 -ErrorAction SilentlyContinue } catch {}
 }
 
 Add-Type -TypeDefinition @"
@@ -58,7 +62,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 
-public class HexWin32 {
+public class HexWin32V8 {
   [StructLayout(LayoutKind.Sequential)]
   public struct RECT {
     public int Left;
@@ -75,6 +79,7 @@ public class HexWin32 {
 
   public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
+  [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
   [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);
@@ -88,13 +93,20 @@ public class HexWin32 {
   [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
   [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
-  [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
 
   public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+  public static readonly IntPtr DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = new IntPtr(-4);
   public const uint SWP_NOSIZE = 0x0001;
   public const uint SWP_NOMOVE = 0x0002;
   public const uint SWP_NOACTIVATE = 0x0010;
   public const uint SWP_SHOWWINDOW = 0x0040;
+
+  public static void EnableBestDpiAwareness() {
+    try {
+      if (SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) return;
+    } catch {}
+    try { SetProcessDPIAware(); } catch {}
+  }
 
   public static IntPtr FindLeagueWindow() {
     IntPtr h = FindWindow("RiotWindowClass", null);
@@ -141,9 +153,6 @@ public class HexWin32 {
     return tIdx != -1 && (oIdx == -1 || tIdx < oIdx);
   }
 
-  // Returns:
-  //   "ok" or "ok:pinned" when League of Legends is active/unobstructed
-  //   "inactive:<reason>" when game is missing, minimized, or covered by HexLens / another app
   public static string CheckGameAndPinOverlay(
     IntPtr lolHwnd,
     IntPtr overlayHwnd,
@@ -157,7 +166,6 @@ public class HexWin32 {
       uint fgPid = 0;
       GetWindowThreadProcessId(fg, out fgPid);
 
-      // Never scan or display overlay while HexLens main window is focused
       if (parentPid > 0 && fgPid == (uint)parentPid) {
         return "inactive:hexlens_focused";
       }
@@ -166,12 +174,10 @@ public class HexWin32 {
       GetClassName(fg, clsBuf, clsBuf.Capacity);
       string cls = clsBuf.ToString();
 
-      // Ignore desktop/taskbar/IME focus so clicking taskbar doesn't hide badges
       bool isShell = (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd");
       if (!isShell) {
         RECT fgRect;
         if (GetWindowRect(fg, out fgRect)) {
-          // Check overlap area with the LoL augment card region
           int cL = gx + (int)(gw * 0.08);
           int cT = gy + (int)(gh * 0.16);
           int cR = gx + (int)(gw * 0.92);
@@ -195,8 +201,6 @@ public class HexWin32 {
       }
     }
 
-    // League of Legends is active/unobstructed: pin our transparent overlay strictly above LoL
-    // using a single clean SetWindowPos(HWND_TOPMOST) — never SetWindowLong on Chromium DWM windows!
     if (overlayHwnd != IntPtr.Zero && IsWindow(overlayHwnd) && IsWindowVisible(overlayHwnd)) {
       if (IsWindowAbove(lolHwnd, overlayHwnd)) {
         SetWindowPos(
@@ -213,9 +217,8 @@ public class HexWin32 {
   }
 }
 "@
-[void][HexWin32]::SetProcessDPIAware()
+[HexWin32V8]::EnableBestDpiAwareness()
 
-Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
 $null = [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
@@ -247,45 +250,6 @@ if ($null -eq $engine) {
   exit 1
 }
 
-$bmp = $null
-$gfx = $null
-$ocrBmp = $null
-$ocrGfx = $null
-$curCropW = 0
-$curCropH = 0
-$curOcrW = 0
-$curOcrH = 0
-$sizeObj = $null
-
-function Ensure-CaptureBuffers([int]$w, [int]$h) {
-  if ($script:bmp -ne $null -and $script:curCropW -eq $w -and $script:curCropH -eq $h) {
-    return
-  }
-  if ($script:ocrGfx -ne $null) { $script:ocrGfx.Dispose(); $script:ocrGfx = $null }
-  if ($script:ocrBmp -ne $null) { $script:ocrBmp.Dispose(); $script:ocrBmp = $null }
-  if ($script:gfx -ne $null) { $script:gfx.Dispose(); $script:gfx = $null }
-  if ($script:bmp -ne $null) { $script:bmp.Dispose(); $script:bmp = $null }
-
-  $script:curCropW = $w
-  $script:curCropH = $h
-  $script:bmp = New-Object System.Drawing.Bitmap($w, $h, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
-  $script:gfx = [System.Drawing.Graphics]::FromImage($script:bmp)
-  $script:sizeObj = New-Object System.Drawing.Size($w, $h)
-
-  # Downscale 4K/ultrawide captures to max 1920px width for 4-8x faster OCR & lower WIC memory
-  if ($w -gt 1920) {
-    $scale = 1920.0 / $w
-    $script:curOcrW = 1920
-    $script:curOcrH = [Math]::Max(100, [int][Math]::Round($h * $scale))
-    $script:ocrBmp = New-Object System.Drawing.Bitmap($script:curOcrW, $script:curOcrH, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
-    $script:ocrGfx = [System.Drawing.Graphics]::FromImage($script:ocrBmp)
-    $script:ocrGfx.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::Bilinear
-  } else {
-    $script:curOcrW = $w
-    $script:curOcrH = $h
-  }
-}
-
 function Read-OverlayHwnd() {
   if (-not $OverlayStateFile) { return [IntPtr]::Zero }
   try {
@@ -303,87 +267,39 @@ function Read-OverlayHwnd() {
   return [IntPtr]::Zero
 }
 
-function Get-FingerprintAndBlack($bitmap, [int]$w, [int]$h) {
-  $sb = New-Object System.Text.StringBuilder(192)
-  $maxCh = 0
-  for ($gy = 1; $gy -le 6; $gy++) {
-    $py = [int]($h * $gy / 7.0)
-    for ($gx = 1; $gx -le 10; $gx++) {
-      $px = [int]($w * $gx / 11.0)
-      $c = $bitmap.GetPixel($px, $py)
-      if ($c.R -gt $maxCh) { $maxCh = $c.R }
-      if ($c.G -gt $maxCh) { $maxCh = $c.G }
-      if ($c.B -gt $maxCh) { $maxCh = $c.B }
-      [void]$sb.Append([char](48 + ($c.R -shr 5)))
-      [void]$sb.Append([char](48 + ($c.G -shr 5)))
-      [void]$sb.Append([char](48 + ($c.B -shr 5)))
-    }
-  }
-  return @{ fp = $sb.ToString(); isBlack = ($maxCh -le 14); maxCh = $maxCh }
-}
-
-function Try-PrintWindowCrop([IntPtr]$lolHwnd, [int]$gw, [int]$gh, [int]$relX, [int]$relY, [int]$cw, [int]$ch, $destGfx) {
-  $fullBmp = $null
-  $fullGfx = $null
-  try {
-    $fullBmp = New-Object System.Drawing.Bitmap($gw, $gh, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
-    $fullGfx = [System.Drawing.Graphics]::FromImage($fullBmp)
-    $hdc = $fullGfx.GetHdc()
-    try {
-      $ok = [HexWin32]::PrintWindow($lolHwnd, $hdc, 2)
-      if (-not $ok) {
-        $ok = [HexWin32]::PrintWindow($lolHwnd, $hdc, 0)
-      }
-    } finally {
-      $fullGfx.ReleaseHdc($hdc)
-    }
-    if (-not $ok) { return $false }
-    $srcRect = New-Object System.Drawing.Rectangle($relX, $relY, $cw, $ch)
-    $dstRect = New-Object System.Drawing.Rectangle(0, 0, $cw, $ch)
-    $destGfx.DrawImage($fullBmp, $dstRect, $srcRect, [System.Drawing.GraphicsUnit]::Pixel)
-    return $true
-  } catch {
-    return $false
-  } finally {
-    if ($fullGfx -ne $null) { $fullGfx.Dispose() }
-    if ($fullBmp -ne $null) { $fullBmp.Dispose() }
-  }
-}
-
-function Run-OcrFrame($bitmap, [int]$gx, [int]$gy, [int]$gw, [int]$gh, [int]$relX, [int]$relY, [int]$cw, [int]$ch, [string]$captureSrc, [int]$maxCh) {
+function Run-OcrOnPng([string]$pngPath, [int]$seq) {
   $sw = [System.Diagnostics.Stopwatch]::StartNew()
-  $targetBmp = $bitmap
-  $scaleX = 1.0
-  $scaleY = 1.0
-  if ($script:ocrBmp -ne $null -and $script:ocrGfx -ne $null) {
-    $script:ocrGfx.DrawImage($bitmap, 0, 0, $script:curOcrW, $script:curOcrH)
-    $targetBmp = $script:ocrBmp
-    $scaleX = [double]$cw / [double]$script:curOcrW
-    $scaleY = [double]$ch / [double]$script:curOcrH
-  }
-
-  $ms = $null
+  $fs = $null
   $ras = $null
   $sbm = $null
   $res = $null
+  $imgW = 0.0
+  $imgH = 0.0
+
   try {
-    $ms = New-Object System.IO.MemoryStream
-    $targetBmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Bmp)
-    $ms.Position = 0
-    $ras = [System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($ms)
+    $fs = [System.IO.File]::Open($pngPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+    $ras = [System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($fs)
     $decoder = AwaitOp ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($ras)) ([Windows.Graphics.Imaging.BitmapDecoder])
+    $imgW = [double]$decoder.PixelWidth
+    $imgH = [double]$decoder.PixelHeight
     $sbm = AwaitOp ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
     $res = AwaitOp ($engine.RecognizeAsync($sbm)) ([Windows.Media.Ocr.OcrResult])
   } finally {
     if ($sbm -ne $null) { try { $sbm.Dispose() } catch {} }
     if ($ras -ne $null) { try { $ras.Dispose() } catch {} }
-    if ($ms -ne $null) { try { $ms.Dispose() } catch {} }
+    if ($fs -ne $null) { try { $fs.Dispose() } catch {} }
   }
   $sw.Stop()
 
-  $gapThreshold = [double]([Math]::Max(18, $script:curOcrW * 0.024))
   $chunks = @()
-  if ($res -ne $null) {
+  if ($res -ne $null -and $imgW -gt 10 -and $imgH -gt 10) {
+    # Map cropped card band (0.04..0.96 W, 0.14..0.82 H) back into [0..1] game-window ratios
+    $bandX = 0.04
+    $bandY = 0.14
+    $bandW = 0.92
+    $bandH = 0.68
+    $gapThreshold = [double]([Math]::Max(18, $imgW * 0.024))
+
     foreach ($line in $res.Lines) {
       $words = @($line.Words)
       if ($words.Count -eq 0) { continue }
@@ -404,10 +320,10 @@ function Run-OcrFrame($bitmap, [int]$gx, [int]$gy, [int]$gw, [int]$gh, [int]$rel
         if ($gap -gt $gapThreshold) {
           $chunks += [PSCustomObject]@{
             text = $curText
-            xCenterRatio = [Math]::Round(($relX + (($curX1 + $curX2) / 2.0) * $scaleX) / $gw, 4)
-            yRatio = [Math]::Round(($relY + $curY1 * $scaleY) / $gh, 4)
-            wRatio = [Math]::Round((($curX2 - $curX1) * $scaleX) / $gw, 4)
-            hRatio = [Math]::Round((($curY2 - $curY1) * $scaleY) / $gh, 4)
+            xCenterRatio = [Math]::Round($bandX + ((($curX1 + $curX2) / 2.0) / $imgW) * $bandW, 4)
+            yRatio = [Math]::Round($bandY + ($curY1 / $imgH) * $bandH, 4)
+            wRatio = [Math]::Round((($curX2 - $curX1) / $imgW) * $bandW, 4)
+            hRatio = [Math]::Round((($curY2 - $curY1) / $imgH) * $bandH, 4)
           }
           $curText = $w.Text
           $curX1 = $wx1; $curY1 = $wy1; $curX2 = $wx2; $curY2 = $wy2
@@ -421,178 +337,131 @@ function Run-OcrFrame($bitmap, [int]$gx, [int]$gy, [int]$gw, [int]$gh, [int]$rel
 
       $chunks += [PSCustomObject]@{
         text = $curText
-        xCenterRatio = [Math]::Round(($relX + (($curX1 + $curX2) / 2.0) * $scaleX) / $gw, 4)
-        yRatio = [Math]::Round(($relY + $curY1 * $scaleY) / $gh, 4)
-        wRatio = [Math]::Round((($curX2 - $curX1) * $scaleX) / $gw, 4)
-        hRatio = [Math]::Round((($curY2 - $curY1) * $scaleY) / $gh, 4)
+        xCenterRatio = [Math]::Round($bandX + ((($curX1 + $curX2) / 2.0) / $imgW) * $bandW, 4)
+        yRatio = [Math]::Round($bandY + ($curY1 / $imgH) * $bandH, 4)
+        wRatio = [Math]::Round((($curX2 - $curX1) / $imgW) * $bandW, 4)
+        hRatio = [Math]::Round((($curY2 - $curY1) / $imgH) * $bandH, 4)
       }
     }
   }
 
-  if ($chunks.Count -eq 0 -and $script:hadChunksRecently) {
-    Write-DebugLog "OCR_ZERO_CHUNKS ms=$($sw.ElapsedMilliseconds) src=$captureSrc maxCh=$maxCh ocrSize=$($script:curOcrW)x$($script:curOcrH)"
-  }
-  $script:hadChunksRecently = ($chunks.Count -gt 0)
-
   $payload = [PSCustomObject]@{
+    ocr = $true
+    seq = $seq
     ms = $sw.ElapsedMilliseconds
-    gameRect = [PSCustomObject]@{ x = $gx; y = $gy; w = $gw; h = $gh }
     chunks = @($chunks)
   }
   Write-Output (ConvertTo-Json -InputObject $payload -Depth 5 -Compress)
 }
 
 Write-Output '{"ready":true}'
-$lastFp = ''
-$ticksSinceOcr = 0
 $ticksParentCheck = 0
 $tickCounter = 0
-$lastState = ''
-$lastLoggedRect = ''
-$script:hadChunksRecently = $false
+$lastStateKey = ''
 
-try {
-  while ($true) {
-    $tickCounter++
-    $ticksParentCheck++
-    if ($ParentPid -gt 0 -and $ticksParentCheck -ge 30) {
-      $ticksParentCheck = 0
-      if ($null -eq (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue)) {
-        break
-      }
+while ($true) {
+  $tickCounter++
+  $ticksParentCheck++
+  if ($ParentPid -gt 0 -and $ticksParentCheck -ge 60) {
+    $ticksParentCheck = 0
+    if ($null -eq (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue)) {
+      break
     }
+  }
 
-    $forceScan = $false
-    if ($ForceFile -and (Test-Path -LiteralPath $ForceFile)) {
-      $forceScan = $true
-      Remove-Item -LiteralPath $ForceFile -Force -ErrorAction SilentlyContinue
-    }
-
+  # 1. Every ~100ms (every 2nd 50ms tick): check LoL window state + pin overlay Z-order
+  if (($tickCounter % 2) -eq 1) {
     try {
-      $lolHwnd = [HexWin32]::FindLeagueWindow()
+      $lolHwnd = [HexWin32V8]::FindLeagueWindow()
       $rectArr = $null
       if ($lolHwnd -ne [IntPtr]::Zero) {
-        $rectArr = [HexWin32]::GetClientScreenRect($lolHwnd)
+        $rectArr = [HexWin32V8]::GetClientScreenRect($lolHwnd)
       }
 
       if ($null -eq $rectArr) {
-        if ($lastState -ne 'inactive:no_window') {
-          $lastState = 'inactive:no_window'
-          $lastFp = ''
+        if ($lastStateKey -ne 'inactive:no_window') {
+          $lastStateKey = 'inactive:no_window'
           Write-DebugLog "STATE -> inactive:no_window"
-          Write-Output '{"inactive":true,"inactiveReason":"no_window","chunks":[]}'
+          Write-Output '{"state":true,"active":false,"inactiveReason":"no_window"}'
         }
-        Start-Sleep -Milliseconds 120
-        continue
-      }
+      } else {
+        $gx = [int]$rectArr[0]
+        $gy = [int]$rectArr[1]
+        $gw = [int]$rectArr[2]
+        $gh = [int]$rectArr[3]
+        $overlayHwnd = Read-OverlayHwnd
+        $checkResult = [HexWin32V8]::CheckGameAndPinOverlay($lolHwnd, $overlayHwnd, $ParentPid, $gx, $gy, $gw, $gh)
 
-      $gx = [int]$rectArr[0]
-      $gy = [int]$rectArr[1]
-      $gw = [int]$rectArr[2]
-      $gh = [int]$rectArr[3]
-      $rectStr = "$gx,$gy,$gw,$gh"
-      if ($rectStr -ne $lastLoggedRect) {
-        $lastLoggedRect = $rectStr
-        Write-DebugLog "GAME_RECT=$rectStr"
-      }
-
-      $overlayHwnd = Read-OverlayHwnd
-      $checkResult = [HexWin32]::CheckGameAndPinOverlay($lolHwnd, $overlayHwnd, $ParentPid, $gx, $gy, $gw, $gh)
-
-      if ($checkResult.StartsWith('inactive:')) {
-        if ($lastState -ne $checkResult) {
-          $lastState = $checkResult
-          $lastFp = ''
-          $reason = $checkResult.Substring(9)
-          Write-DebugLog "STATE -> $checkResult"
-          Write-Output (ConvertTo-Json -InputObject ([PSCustomObject]@{
-            inactive = $true
-            inactiveReason = $reason
-            chunks = @()
-          }) -Depth 3 -Compress)
-        }
-        Start-Sleep -Milliseconds 120
-        continue
-      }
-
-      if ($checkResult -eq 'ok:pinned') {
-        Write-DebugLog "PINNED overlayHwnd=$overlayHwnd above lolHwnd=$lolHwnd"
-      }
-
-      # Game just became active again -> trigger immediate OCR on this tick
-      $justActivated = $false
-      if ($lastState -ne 'active') {
-        $lastState = 'active'
-        $justActivated = $true
-        $lastFp = ''
-        Write-DebugLog "STATE -> active"
-      }
-
-      # Run Z-order pinning every tick (~100ms), and OCR capture every 2nd tick (~200ms)
-      if ($forceScan -or $justActivated -or (($tickCounter % 2) -eq 0)) {
-        $relX = [int]($gw * 0.04)
-        $relY = [int]($gh * 0.14)
-        $cropW = [int]($gw * 0.92)
-        $cropH = [int]($gh * 0.68)
-        $cropX = $gx + $relX
-        $cropY = $gy + $relY
-
-        Ensure-CaptureBuffers $cropW $cropH
-        $gfx.CopyFromScreen($cropX, $cropY, 0, 0, $sizeObj)
-        $captureSrc = 'copy'
-        $info = Get-FingerprintAndBlack $bmp $cropW $cropH
-
-        # Fallback to PrintWindow if CopyFromScreen captured pure black (e.g. DX11 flip transition)
-        if ($info.isBlack) {
-          $pwOk = Try-PrintWindowCrop $lolHwnd $gw $gh $relX $relY $cropW $cropH $gfx
-          if ($pwOk) {
-            $captureSrc = 'pw'
-            $info = Get-FingerprintAndBlack $bmp $cropW $cropH
+        if ($checkResult.StartsWith('inactive:')) {
+          if ($lastStateKey -ne $checkResult) {
+            $lastStateKey = $checkResult
+            $reason = $checkResult.Substring(9)
+            Write-DebugLog "STATE -> $checkResult"
+            Write-Output (ConvertTo-Json -InputObject ([PSCustomObject]@{
+              state = $true
+              active = $false
+              inactiveReason = $reason
+            }) -Depth 3 -Compress)
           }
-        }
-
-        if ($info.isBlack) {
-          Write-DebugLog "BLACK_FRAME src=$captureSrc maxCh=$($info.maxCh)"
-          Write-Output (ConvertTo-Json -InputObject ([PSCustomObject]@{
-            blackFrame = $true
-            gameRect = [PSCustomObject]@{ x = $gx; y = $gy; w = $gw; h = $gh }
-            chunks = @()
-          }) -Depth 4 -Compress)
         } else {
-          $fp = $info.fp
-          $ticksSinceOcr++
-          if ($forceScan -or $justActivated -or ($fp -ne $lastFp) -or ($ticksSinceOcr -ge 10)) {
-            $lastFp = $fp
-            $ticksSinceOcr = 0
-            Run-OcrFrame $bmp $gx $gy $gw $gh $relX $relY $cropW $cropH $captureSrc $info.maxCh
+          if ($checkResult -eq 'ok:pinned') {
+            Write-DebugLog "PINNED overlayHwnd=$overlayHwnd above lolHwnd=$lolHwnd"
+          }
+          $activeKey = "active:$gx,$gy,$gw,$gh"
+          if ($lastStateKey -ne $activeKey) {
+            $lastStateKey = $activeKey
+            Write-DebugLog "STATE -> $activeKey"
+            Write-Output (ConvertTo-Json -InputObject ([PSCustomObject]@{
+              state = $true
+              active = $true
+              gameRect = [PSCustomObject]@{ x = $gx; y = $gy; w = $gw; h = $gh }
+            }) -Depth 4 -Compress)
           }
         }
       }
     } catch {
-      Write-DebugLog "LOOP_ERR: $($_.Exception.Message)"
+      Write-DebugLog "STATE_ERR: $($_.Exception.Message)"
     }
-
-    Start-Sleep -Milliseconds 100
   }
-} finally {
-  if ($ocrGfx -ne $null) { $ocrGfx.Dispose() }
-  if ($ocrBmp -ne $null) { $ocrBmp.Dispose() }
-  if ($gfx -ne $null) { $gfx.Dispose() }
-  if ($bmp -ne $null) { $bmp.Dispose() }
+
+  # 2. Check if Electron submitted a new WGC/DXGI cropped PNG frame for WinRT OCR
+  if ($FrameTriggerFile -and $FramePngFile -and (Test-Path -LiteralPath $FrameTriggerFile)) {
+    try {
+      $seqRaw = (Get-Content -LiteralPath $FrameTriggerFile -Raw -ErrorAction SilentlyContinue)
+      Remove-Item -LiteralPath $FrameTriggerFile -Force -ErrorAction SilentlyContinue
+      $seqNum = 0
+      if ($seqRaw) { [void][int]::TryParse($seqRaw.Trim(), [ref]$seqNum) }
+      if (Test-Path -LiteralPath $FramePngFile) {
+        Run-OcrOnPng $FramePngFile $seqNum
+      }
+    } catch {
+      Write-DebugLog "OCR_ERR: $($_.Exception.Message)"
+    }
+  }
+
+  Start-Sleep -Milliseconds 50
 }
 `
 
 function normalizeLabel(text: string): string {
+  return text
+    .replace(/<[^>]*>/g, '')
+    .replace(/[\s·•\-_—:：,，.。!！?？()（）【】[\]「」"'`~～%+\d]/g, '')
+    .toLowerCase()
+    .trim()
+}
+
+function normalizeTitle(text: string): string {
   return text
     .replace(/[\s·•\-_—:：,，.。!！?？()（）【】[\]「」"'`~～]/g, '')
     .toLowerCase()
     .trim()
 }
 
-function bigrams(s: string): Set<string> {
+function ngrams(s: string, n: number): Set<string> {
   const set = new Set<string>()
-  for (let i = 0; i < s.length - 1; i++) {
-    set.add(s.slice(i, i + 2))
+  for (let i = 0; i <= s.length - n; i++) {
+    set.add(s.slice(i, i + n))
   }
   return set
 }
@@ -601,8 +470,8 @@ function diceSimilarity(a: string, b: string): number {
   if (!a || !b) return 0
   if (a === b) return 1
   if (a.length < 2 || b.length < 2) return 0
-  const ba = bigrams(a)
-  const bb = bigrams(b)
+  const ba = ngrams(a, 2)
+  const bb = ngrams(b, 2)
   let inter = 0
   for (const g of ba) {
     if (bb.has(g)) inter++
@@ -610,31 +479,58 @@ function diceSimilarity(a: string, b: string): number {
   return (2 * inter) / (ba.size + bb.size)
 }
 
+interface PreparedRating {
+  rating: ChampionAugmentRating
+  cleanName: string
+  cleanDesc: string
+  descTrigrams: Set<string>
+}
+
+interface CardCandidate {
+  rating: ChampionAugmentRating
+  xCenterRatio: number
+  yRatio: number
+  wRatio: number
+  hRatio: number
+  confidence: number
+  viaDesc?: boolean
+}
+
+/**
+ * Dual-stage augment matcher:
+ *   Stage 1: Direct fuzzy match on card titles (exact/substring/Dice)
+ *   Stage 2: Column-level Title + Description fusion fallback — recovers cards
+ *            even if OCR clipped part of the title (e.g. "王冠" + description "获得攻击力、法术强度...")
+ */
 export function matchChunksToCardBadges(
   chunks: OcrChunk[],
   ratings: ChampionAugmentRating[]
 ): CardBadgeItem[] {
   if (chunks.length === 0 || ratings.length === 0) return []
 
-  const preparedRatings = ratings
-    .map((r) => ({ rating: r, cleanName: normalizeLabel(r.name) }))
+  const prepared: PreparedRating[] = ratings
+    .map((r) => {
+      const cleanName = normalizeTitle(r.name)
+      const cleanDesc = normalizeLabel(r.description || '')
+      return {
+        rating: r,
+        cleanName,
+        cleanDesc,
+        descTrigrams: cleanDesc.length >= 6 ? ngrams(cleanDesc, 3) : new Set<string>()
+      }
+    })
     .filter((x) => x.cleanName.length >= 2)
 
-  interface Candidate {
-    rating: ChampionAugmentRating
-    chunk: OcrChunk
-    confidence: number
-  }
-
-  const candidates: Candidate[] = []
+  // --- Stage 1: Direct Title Matching ---
+  const titleCandidates: CardCandidate[] = []
 
   for (const chunk of chunks) {
-    const cleanChunk = normalizeLabel(chunk.text)
+    const cleanChunk = normalizeTitle(chunk.text)
     if (cleanChunk.length < 2 || cleanChunk.length > 16) continue
 
     let best: { rating: ChampionAugmentRating; score: number } | null = null
 
-    for (const entry of preparedRatings) {
+    for (const entry of prepared) {
       const target = entry.cleanName
       let score = 0
 
@@ -662,45 +558,136 @@ export function matchChunksToCardBadges(
     }
 
     if (best) {
-      candidates.push({
+      titleCandidates.push({
         rating: best.rating,
-        chunk,
+        xCenterRatio: chunk.xCenterRatio,
+        yRatio: chunk.yRatio,
+        wRatio: chunk.wRatio,
+        hRatio: chunk.hRatio,
         confidence: best.score
       })
     }
   }
 
-  if (candidates.length < 2) return []
-
-  // Find dominant horizontal row of cards (titles sit within ±0.16 vertical band)
-  let bestRow: Candidate[] = []
-  for (const anchor of candidates) {
-    const row = candidates.filter((c) => Math.abs(c.chunk.yRatio - anchor.chunk.yRatio) <= 0.16)
-    if (row.length > bestRow.length) {
-      bestRow = row
+  // Pick dominant horizontal title row from Stage 1
+  let bestTitleRow: CardCandidate[] = []
+  for (const anchor of titleCandidates) {
+    const row = titleCandidates.filter((c) => Math.abs(c.yRatio - anchor.yRatio) <= 0.16)
+    if (row.length > bestTitleRow.length) {
+      bestTitleRow = row
     }
   }
 
-  if (bestRow.length < 2) return []
-
-  // Deduplicate by augmentId and horizontal proximity
-  bestRow.sort((a, b) => b.confidence - a.confidence)
-  const deduped: Candidate[] = []
+  bestTitleRow.sort((a, b) => b.confidence - a.confidence)
+  const deduped: CardCandidate[] = []
   const seenIds = new Set<number>()
 
-  for (const cand of bestRow) {
+  for (const cand of bestTitleRow) {
     if (seenIds.has(cand.rating.augmentId)) continue
-    const overlapsX = deduped.some(
-      (d) => Math.abs(d.chunk.xCenterRatio - cand.chunk.xCenterRatio) < 0.08
-    )
+    const overlapsX = deduped.some((d) => Math.abs(d.xCenterRatio - cand.xCenterRatio) < 0.08)
     if (overlapsX) continue
     seenIds.add(cand.rating.augmentId)
     deduped.push(cand)
   }
 
+  // --- Stage 2: Column-based Title + Description Fusion Fallback ---
+  // Group card-band chunks into horizontal columns (handles 2, 3, and 4 cards)
+  const bandChunks = chunks.filter((c) => c.yRatio >= 0.24 && c.yRatio <= 0.78)
+  const sortedByX = [...bandChunks].sort((a, b) => a.xCenterRatio - b.xCenterRatio)
+  const columns: OcrChunk[][] = []
+
+  for (const c of sortedByX) {
+    const lastCol = columns[columns.length - 1]
+    if (!lastCol) {
+      columns.push([c])
+      continue
+    }
+    const avgX = lastCol.reduce((sum, item) => sum + item.xCenterRatio, 0) / lastCol.length
+    if (Math.abs(c.xCenterRatio - avgX) <= 0.12) {
+      lastCol.push(c)
+    } else {
+      columns.push([c])
+    }
+  }
+
+  const medianTitleY =
+    deduped.length > 0
+      ? deduped.map((d) => d.yRatio).sort((a, b) => a - b)[Math.floor(deduped.length / 2)]
+      : 0.45
+
+  for (const col of columns) {
+    const colCenterX = col.reduce((s, c) => s + c.xCenterRatio, 0) / col.length
+    // Skip columns that already have a Stage 1 title match
+    if (deduped.some((d) => Math.abs(d.xCenterRatio - colCenterX) < 0.1)) continue
+
+    const cleanChunks = col
+      .map((c) => normalizeLabel(c.text))
+      .filter((t) => t.length >= 2)
+    const combined = cleanChunks.join('')
+    if (combined.length < 6) continue
+
+    const colTrigrams = ngrams(combined, 3)
+
+    let top1: { entry: PreparedRating; score: number } | null = null
+    let top2Score = 0
+
+    for (const entry of prepared) {
+      if (seenIds.has(entry.rating.augmentId)) continue
+      if (entry.cleanDesc.length < 6) continue
+
+      let score = 0
+
+      // Partial title prefix/contains bonus (e.g. "王冠" inside "王冠之重")
+      for (const ch of cleanChunks) {
+        if (ch.length >= 2 && ch.length <= 8 && entry.cleanName.includes(ch)) {
+          score += ch.length * 1.6
+        }
+        if (ch.length >= 4 && entry.cleanDesc.includes(ch)) {
+          score += ch.length * 1.4
+        }
+      }
+
+      // Description trigram containment
+      if (entry.descTrigrams.size > 0 && colTrigrams.size > 0) {
+        let triHits = 0
+        for (const g of colTrigrams) {
+          if (entry.descTrigrams.has(g)) triHits++
+        }
+        score += triHits * 1.8
+      }
+
+      if (score > (top1?.score ?? 0)) {
+        top2Score = top1?.score ?? 0
+        top1 = { entry, score }
+      } else if (score > top2Score) {
+        top2Score = score
+      }
+    }
+
+    // Require high absolute description score + clear separation from runner-up
+    if (top1 && top1.score >= 12 && (top1.score >= top2Score * 1.25 || top1.score >= 22)) {
+      seenIds.add(top1.entry.rating.augmentId)
+      const topChunk = [...col].sort((a, b) => a.yRatio - b.yRatio)[0]
+      const anchorY =
+        deduped.length > 0
+          ? medianTitleY
+          : Math.max(0.36, Math.min(0.52, topChunk.yRatio))
+
+      deduped.push({
+        rating: top1.entry.rating,
+        xCenterRatio: colCenterX,
+        yRatio: anchorY,
+        wRatio: topChunk.wRatio,
+        hRatio: topChunk.hRatio,
+        confidence: Math.min(0.9, top1.score / 30),
+        viaDesc: true
+      })
+    }
+  }
+
   if (deduped.length < 2) return []
 
-  deduped.sort((a, b) => a.chunk.xCenterRatio - b.chunk.xCenterRatio)
+  deduped.sort((a, b) => a.xCenterRatio - b.xCenterRatio)
 
   const bestTier = Math.min(...deduped.map((d) => d.rating.tierNum))
   const bestTierCandidates = deduped.filter((d) => d.rating.tierNum === bestTier)
@@ -711,7 +698,8 @@ export function matchChunksToCardBadges(
     }
   }
 
-  return deduped.map(({ rating, chunk }) => {
+  return deduped.map((item) => {
+    const { rating } = item
     const isBest =
       rating.tierNum === bestTier &&
       (bestPlacement === Infinity ||
@@ -726,10 +714,10 @@ export function matchChunksToCardBadges(
       tierNum: rating.tierNum,
       rarity: rating.rarity,
       isBest,
-      xCenterRatio: chunk.xCenterRatio,
-      yRatio: chunk.yRatio,
-      wRatio: chunk.wRatio,
-      hRatio: chunk.hRatio,
+      xCenterRatio: item.xCenterRatio,
+      yRatio: item.yRatio,
+      wRatio: item.wRatio,
+      hRatio: item.hRatio,
       avgPlacement: rating.avgPlacement,
       personalGames: rating.personalGames,
       personalWinRate: rating.personalWinRate
@@ -763,27 +751,32 @@ export function appendOverlayDebugLog(message: string): void {
   }
 }
 
-function ensureWatchScript(): string {
+function ensureOcrEngineScript(): string {
   if (cachedWatchScriptPath && fs.existsSync(cachedWatchScriptPath)) {
     return cachedWatchScriptPath
   }
-  const scriptFile = path.join(getOcrDir(), 'watch-ocr-v7.ps1')
-  fs.writeFileSync(scriptFile, WATCHER_POWERSHELL_SCRIPT, 'utf-8')
+  const scriptFile = path.join(getOcrDir(), 'ocr-engine-v8.ps1')
+  fs.writeFileSync(scriptFile, OCR_ENGINE_POWERSHELL_SCRIPT, 'utf-8')
   cachedWatchScriptPath = scriptFile
   return scriptFile
 }
 
-export class PersistentOcrWatcher extends EventEmitter {
+export class PersistentOcrWorker extends EventEmitter {
   private proc: ChildProcess | null = null
-  private forceFile: string
   private overlayStateFile: string
+  private framePngFile: string
+  private frameTriggerFile: string
   private debugLogFile: string
   private running = false
+  private busy = false
+  private seq = 0
 
   constructor(overlayStateFile?: string) {
     super()
-    this.forceFile = path.join(getOcrDir(), `force-scan-${process.pid}.flag`)
+    const dir = getOcrDir()
     this.overlayStateFile = overlayStateFile ?? getOverlayStateFilePath()
+    this.framePngFile = path.join(dir, `frame-${process.pid}.png`)
+    this.frameTriggerFile = path.join(dir, `frame-trigger-${process.pid}.flag`)
     this.debugLogFile = getOverlayDebugLogPath()
   }
 
@@ -791,12 +784,17 @@ export class PersistentOcrWatcher extends EventEmitter {
     return this.running && this.proc !== null && !this.proc.killed
   }
 
+  public isBusy(): boolean {
+    return this.busy
+  }
+
   public start(): void {
     if (process.platform !== 'win32') return
     if (this.proc && !this.proc.killed) return
 
-    const scriptFile = ensureWatchScript()
+    const scriptFile = ensureOcrEngineScript()
     this.running = true
+    this.busy = false
 
     const child = spawn(
       'powershell.exe',
@@ -808,10 +806,12 @@ export class PersistentOcrWatcher extends EventEmitter {
         scriptFile,
         '-ParentPid',
         String(process.pid),
-        '-ForceFile',
-        this.forceFile,
         '-OverlayStateFile',
         this.overlayStateFile,
+        '-FramePngFile',
+        this.framePngFile,
+        '-FrameTriggerFile',
+        this.frameTriggerFile,
         '-DebugLogFile',
         this.debugLogFile
       ],
@@ -829,23 +829,35 @@ export class PersistentOcrWatcher extends EventEmitter {
         const trimmed = line.trim()
         if (!trimmed.startsWith('{')) return
         try {
-          const parsed = JSON.parse(trimmed) as Partial<WorkerFrameEvent> & {
+          const parsed = JSON.parse(trimmed) as {
             ready?: boolean
             error?: string
+            state?: boolean
+            active?: boolean
+            gameRect?: GameScreenRect
+            inactiveReason?: string
+            ocr?: boolean
+            seq?: number
+            ms?: number
+            chunks?: OcrChunk[]
           }
           if (parsed.ready) {
             this.emit('ready')
           } else if (parsed.error) {
             this.emit('error', new Error(parsed.error))
-          } else if (Array.isArray(parsed.chunks)) {
-            this.emit('frame', {
-              ms: Number(parsed.ms ?? 0),
-              chunks: parsed.chunks,
+          } else if (parsed.state) {
+            this.emit('state', {
+              active: Boolean(parsed.active),
               gameRect: parsed.gameRect,
-              inactive: Boolean(parsed.inactive),
-              inactiveReason: parsed.inactiveReason,
-              blackFrame: Boolean(parsed.blackFrame)
-            } as WorkerFrameEvent)
+              inactiveReason: parsed.inactiveReason
+            } as WorkerStateEvent)
+          } else if (parsed.ocr && Array.isArray(parsed.chunks)) {
+            this.busy = false
+            this.emit('ocr', {
+              ms: Number(parsed.ms ?? 0),
+              seq: Number(parsed.seq ?? 0),
+              chunks: parsed.chunks
+            } as WorkerOcrEvent)
           }
         } catch {
           // ignore non-json output
@@ -857,30 +869,36 @@ export class PersistentOcrWatcher extends EventEmitter {
         if (this.proc === child) {
           this.proc = null
           this.running = false
+          this.busy = false
           this.emit('stopped')
         }
       })
     }
   }
 
-  public forceScan(): void {
-    if (!this.isRunning()) {
-      this.start()
-      return
-    }
+  public submitPngFrame(pngBuffer: Buffer): boolean {
+    if (!this.isRunning() || this.busy || pngBuffer.length === 0) return false
     try {
-      fs.writeFileSync(this.forceFile, String(Date.now()), 'utf-8')
+      this.busy = true
+      this.seq += 1
+      fs.writeFileSync(this.framePngFile, pngBuffer)
+      fs.writeFileSync(this.frameTriggerFile, String(this.seq), 'utf-8')
+      return true
     } catch {
-      // ignore
+      this.busy = false
+      return false
     }
   }
 
   public stop(): void {
     this.running = false
-    try {
-      if (fs.existsSync(this.forceFile)) fs.unlinkSync(this.forceFile)
-    } catch {
-      // ignore
+    this.busy = false
+    for (const file of [this.frameTriggerFile, this.framePngFile]) {
+      try {
+        if (fs.existsSync(file)) fs.unlinkSync(file)
+      } catch {
+        // ignore
+      }
     }
     if (!this.proc) return
     const target = this.proc
