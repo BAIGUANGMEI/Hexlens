@@ -18,8 +18,8 @@
     "typecheck:node": "tsc --noEmit -p tsconfig.node.json --composite false",
     "typecheck:web": "tsc --noEmit -p tsconfig.web.json --composite false",
     "typecheck": "pnpm run typecheck:node && pnpm run typecheck:web",
-    "dist:win": "pnpm run build && electron-builder --win",
-    "dist:portable": "pnpm run build && electron-builder --win portable"
+    "dist:win": "pnpm run build && electron-builder --win --publish never",
+    "dist:portable": "pnpm run build && electron-builder --win portable --publish never"
   },
   "dependencies": {
     "lucide-react": "^0.487.0",
