@@ -12,6 +12,8 @@ import { AugmentAdvisorService } from './augments/advisor'
 import { LiveAugmentOverlayController } from './augments/liveWatcher'
 import { OverlayWindowManager } from './overlay'
 import { HiddenMmrEngine } from './mmr/engine'
+import { TeamCompAdvisor } from './comp/advisor'
+import { classifyQueue } from '@shared/queues'
 import type {
   AppSettings,
   AugmentAdvisorMode,
@@ -41,6 +43,7 @@ let augmentAdvisor: AugmentAdvisorService
 let overlayManager: OverlayWindowManager
 let liveOverlayController: LiveAugmentOverlayController
 let mmrEngine: HiddenMmrEngine
+let compAdvisor: TeamCompAdvisor
 
 let lastTrackedPuuid: string | null = null
 let lastAdvisorChampionId: number | null = null
@@ -490,6 +493,8 @@ function registerIpcHandlers(): void {
         queueName: '未连接客户端',
         allyTeam: [],
         enemyTeam: [],
+        benchChampionIds: [],
+        compAdvice: null,
         updatedAt: Date.now()
       }
     }
@@ -503,8 +508,33 @@ function registerIpcHandlers(): void {
         }))
       snap.allyTeam = attach(snap.allyTeam)
       snap.enemyTeam = attach(snap.enemyTeam)
+
+      if (snap.mode === 'champ-select') {
+        const selfSlot = snap.allyTeam.find((p) => p.isSelf)
+        const queueCls = classifyQueue(snap.queueId)
+        snap.compAdvice = await compAdvisor.buildAdvice({
+          queueCategory: queueCls.category,
+          allyChampionIds: snap.allyTeam.map(
+            (p) => p.selectedChampionId || p.championPickIntent || 0
+          ),
+          selfChampionId:
+            selfSlot?.selectedChampionId || selfSlot?.championPickIntent || 0,
+          selfAssignedPosition: selfSlot?.assignedPosition ?? '',
+          benchChampionIds: snap.benchChampionIds,
+          metadata: metadataManager.getBundle(),
+          selfPuuid: selfSlot?.puuid || lastTrackedPuuid
+        })
+      }
     }
     return snap
+  })
+
+  ipcMain.handle('live:swapBenchChampion', async (_event, championId: number) => {
+    const ok = await lcuService.swapBenchChampion(championId)
+    if (ok) {
+      sendToRenderer('event:live-session-updated')
+    }
+    return ok
   })
 
   ipcMain.handle(
@@ -710,6 +740,7 @@ app.whenReady().then(async () => {
     await db.init()
 
     mmrEngine = new HiddenMmrEngine(db)
+    compAdvisor = new TeamCompAdvisor(db)
     const recentSelf = db.getRecentSearches(1)
     if (recentSelf.length > 0) {
       lastTrackedPuuid = recentSelf[0].puuid

@@ -172,6 +172,8 @@ export interface LiveSessionSnapshot {
   queueName: string
   allyTeam: LivePlayerAnalysis[]
   enemyTeam: LivePlayerAnalysis[]
+  benchChampionIds: number[]
+  compAdvice?: TeamCompAdvice | null
   updatedAt: number
 }
 
@@ -181,6 +183,45 @@ export interface ChampionMeta {
   name: string
   title: string
   iconUrl: string
+  tags?: string[]
+  info?: {
+    attack: number
+    defense: number
+    magic: number
+  }
+}
+
+export interface CompIssueTag {
+  label: string
+  tone: 'good' | 'warn' | 'info'
+}
+
+export interface ChampionPickRecommendation {
+  championId: number
+  championName: string
+  championIconUrl: string
+  source: 'bench' | 'pool'
+  tierNum: 1 | 2 | 3 | 4 | 5
+  grade: AugmentTierGrade
+  score: number
+  reasons: string[]
+  personalGames?: number
+  personalWinRate?: number
+}
+
+export interface TeamCompAdvice {
+  overallGrade: 'S' | 'A' | 'B' | 'C'
+  adCount: number
+  apCount: number
+  frontlineCount: number
+  marksmanCount: number
+  supportCount: number
+  pickedCount: number
+  summary: string
+  tags: CompIssueTag[]
+  benchRecommendations: ChampionPickRecommendation[]
+  poolRecommendations: ChampionPickRecommendation[]
+  patch: string
 }
 
 export interface ItemMeta {

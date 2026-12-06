@@ -95,7 +95,9 @@ const hexlensApi = {
       ipcRenderer.invoke('match:getDetail', gameId, focusPuuid)
   },
   live: {
-    getSnapshot: (): Promise<LiveSessionSnapshot> => ipcRenderer.invoke('live:getSnapshot')
+    getSnapshot: (): Promise<LiveSessionSnapshot> => ipcRenderer.invoke('live:getSnapshot'),
+    swapBenchChampion: (championId: number): Promise<boolean> =>
+      ipcRenderer.invoke('live:swapBenchChampion', championId)
   },
   analytics: {
     get: (

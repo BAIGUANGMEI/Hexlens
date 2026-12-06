@@ -1,11 +1,23 @@
-import React from 'react'
-import { Swords, RefreshCw, ExternalLink, Users, Shield, Gauge } from 'lucide-react'
+import React, { useState } from 'react'
+import {
+  Swords,
+  RefreshCw,
+  ExternalLink,
+  Users,
+  Shield,
+  Gauge,
+  Sparkles,
+  ArrowLeftRight
+} from 'lucide-react'
 import { GAMEFLOW_ZH_MAP, POSITION_ZH_MAP } from '@shared/queues'
 import type {
+  AugmentTierGrade,
+  ChampionPickRecommendation,
   LcuConnectionState,
   LivePlayerAnalysis,
   LiveSessionSnapshot,
-  StaticMetadataBundle
+  StaticMetadataBundle,
+  TeamCompAdvice
 } from '@shared/types'
 import { LiveCardsSkeleton } from '../components/Skeleton'
 import { winRateColorClass } from '../utils/format'
@@ -24,6 +36,178 @@ const PREMADE_BADGE_COLORS = [
   'bg-amber-50 text-amber-700 border-amber-200',
   'bg-teal-50 text-teal-700 border-teal-200'
 ]
+
+const COMP_GRADE_COLORS: Record<TeamCompAdvice['overallGrade'], string> = {
+  S: 'bg-amber-500 text-white',
+  A: 'bg-emerald-600 text-white',
+  B: 'bg-blue-600 text-white',
+  C: 'bg-rose-500 text-white'
+}
+
+const PICK_TIER_COLORS: Record<AugmentTierGrade, string> = {
+  S: 'bg-amber-500 text-white',
+  A: 'bg-emerald-600 text-white',
+  B: 'bg-blue-600 text-white',
+  C: 'bg-slate-500 text-white',
+  D: 'bg-rose-500 text-white'
+}
+
+const CompAdvisorPanel: React.FC<{
+  advice: TeamCompAdvice
+  onSwapBench: (championId: number) => Promise<void>
+}> = ({ advice, onSwapBench }) => {
+  const [swappingId, setSwappingId] = useState<number | null>(null)
+  const hasBench = advice.benchRecommendations.length > 0
+  const picks: ChampionPickRecommendation[] = hasBench
+    ? advice.benchRecommendations
+    : advice.poolRecommendations
+
+  const handleSwap = async (cid: number): Promise<void> => {
+    setSwappingId(cid)
+    try {
+      await onSwapBench(cid)
+    } finally {
+      setSwappingId(null)
+    }
+  }
+
+  return (
+    <section className="card-surface rounded-2xl p-4 space-y-3.5 border-blue-200/80">
+      {/* Top Diagnosis Row */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3 min-w-0">
+          <div
+            className={`w-10 h-10 rounded-xl font-black text-base flex items-center justify-center shrink-0 shadow-sm ${
+              COMP_GRADE_COLORS[advice.overallGrade]
+            }`}
+          >
+            {advice.overallGrade}
+          </div>
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 flex-wrap">
+              <h2 className="text-sm font-bold text-slate-900">实时阵容诊断与补位推荐</h2>
+              <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-100 text-slate-500">
+                v{advice.patch}
+              </span>
+              {advice.tags.map((t, idx) => (
+                <span
+                  key={idx}
+                  className={`text-[10px] font-medium px-2 py-0.5 rounded-full ${
+                    t.tone === 'good'
+                      ? 'bg-emerald-50 text-emerald-700'
+                      : t.tone === 'warn'
+                        ? 'bg-rose-50 text-rose-700'
+                        : 'bg-slate-100 text-slate-600'
+                  }`}
+                >
+                  {t.label}
+                </span>
+              ))}
+            </div>
+            <p className="text-xs text-slate-500 mt-0.5">{advice.summary}</p>
+          </div>
+        </div>
+
+        {/* Role Composition Counts */}
+        <div className="flex items-center gap-2 text-[11px] tabular-nums shrink-0">
+          <span className="px-2 py-1 rounded-lg bg-orange-50 text-orange-700 font-medium">
+            物理 {advice.adCount}
+          </span>
+          <span className="px-2 py-1 rounded-lg bg-indigo-50 text-indigo-700 font-medium">
+            法术 {advice.apCount}
+          </span>
+          <span className="px-2 py-1 rounded-lg bg-emerald-50 text-emerald-700 font-medium">
+            前排 {advice.frontlineCount}
+          </span>
+          <span className="px-2 py-1 rounded-lg bg-sky-50 text-sky-700 font-medium">
+            辅助 {advice.supportCount}
+          </span>
+        </div>
+      </div>
+
+      {/* Recommendations */}
+      {picks.length > 0 && (
+        <div className="space-y-2 pt-2 border-t border-slate-100">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-semibold text-slate-800 inline-flex items-center gap-1.5">
+              <Sparkles className="w-3.5 h-3.5 text-amber-500" />
+              {hasBench
+                ? '备选池（板凳席）最优换人推荐'
+                : '最适配当前阵容的英雄推荐（版本强度 + 补位 + 个人胜率）'}
+            </span>
+            {hasBench && (
+              <span className="text-[11px] text-slate-400">点击「换上」可直接与板凳席交换</span>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+            {picks.map((pick, idx) => (
+              <div
+                key={pick.championId}
+                className={`p-2.5 rounded-xl border flex items-center justify-between gap-2.5 transition-colors ${
+                  idx === 0
+                    ? 'bg-blue-50/50 border-blue-200'
+                    : 'bg-slate-50/70 border-slate-200/80'
+                }`}
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="relative w-9 h-9 rounded-lg overflow-hidden border border-slate-200 bg-white shrink-0">
+                    {pick.championIconUrl && (
+                      <img
+                        src={pick.championIconUrl}
+                        alt={pick.championName}
+                        className="w-full h-full object-cover"
+                      />
+                    )}
+                    <span
+                      className={`absolute bottom-0 right-0 px-1 text-[9px] font-black leading-tight rounded-tl ${
+                        PICK_TIER_COLORS[pick.grade]
+                      }`}
+                    >
+                      {pick.grade}
+                    </span>
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-slate-900 truncate flex items-center gap-1">
+                      <span className="truncate">{pick.championName}</span>
+                      {idx === 0 && (
+                        <span className="text-[9px] px-1.5 py-0.2 rounded bg-amber-100 text-amber-700 font-semibold shrink-0">
+                          首选
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1 flex-wrap mt-0.5">
+                      {pick.reasons.map((r, rIdx) => (
+                        <span
+                          key={rIdx}
+                          className="text-[10px] px-1.5 py-0.2 rounded bg-white border border-slate-200 text-slate-600"
+                        >
+                          {r}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                {hasBench && (
+                  <button
+                    type="button"
+                    disabled={swappingId !== null}
+                    onClick={() => void handleSwap(pick.championId)}
+                    className="px-2.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-medium inline-flex items-center gap-1 shrink-0 transition-colors disabled:opacity-50"
+                  >
+                    <ArrowLeftRight className="w-3 h-3" />
+                    <span>{swappingId === pick.championId ? '切换中' : '换上'}</span>
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </section>
+  )
+}
 
 const PlayerCard: React.FC<{
   player: LivePlayerAnalysis
@@ -273,6 +457,17 @@ export const ChampSelectPage: React.FC<ChampSelectPageProps> = ({
 
       {isActive && (
         <div className="space-y-5">
+          {/* Team Composition & Bench Swap Advisor (Champ Select) */}
+          {snapshot.mode === 'champ-select' && snapshot.compAdvice && (
+            <CompAdvisorPanel
+              advice={snapshot.compAdvice}
+              onSwapBench={async (cid) => {
+                await window.hexlens.live.swapBenchChampion(cid)
+                onRefresh()
+              }}
+            />
+          )}
+
           {/* Ally Team */}
           <div className="space-y-2.5">
             <div className="flex items-center justify-between px-1">

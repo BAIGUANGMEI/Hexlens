@@ -77,6 +77,9 @@ interface RawChampSelectSession {
     championId?: number
     championPickIntent?: number
   }>
+  benchChampions?: Array<{
+    championId?: number
+  }>
   localPlayerCellId?: number
 }
 
@@ -261,6 +264,18 @@ export class LcuService {
   public async acceptReadyCheck(): Promise<boolean> {
     try {
       const res = await this.connector.request('POST', '/lol-matchmaking/v1/ready-check/accept')
+      return res.status >= 200 && res.status < 300
+    } catch {
+      return false
+    }
+  }
+
+  public async swapBenchChampion(championId: number): Promise<boolean> {
+    try {
+      const res = await this.connector.request(
+        'POST',
+        `/lol-champ-select/v1/session/bench/swap/${championId}`
+      )
       return res.status >= 200 && res.status < 300
     } catch {
       return false
@@ -533,6 +548,7 @@ export class LcuService {
       queueName: '未在对局中',
       allyTeam: [],
       enemyTeam: [],
+      benchChampionIds: [],
       updatedAt: Date.now()
     }
   }
@@ -551,6 +567,7 @@ export class LcuService {
         queueName: '未检测到选人会话',
         allyTeam: [],
         enemyTeam: [],
+        benchChampionIds: [],
         updatedAt: Date.now()
       }
     }
@@ -569,6 +586,9 @@ export class LcuService {
     const queueInfo = classifyQueue(queueId)
     const myTeam = sessionRes.data.myTeam ?? []
     const localCellId = sessionRes.data.localPlayerCellId
+    const benchChampionIds = (sessionRes.data.benchChampions ?? [])
+      .map((b) => asNumber(b.championId))
+      .filter((id) => id > 0)
 
     const rawAllies = await Promise.all(
       myTeam.map((slot) =>
@@ -593,6 +613,7 @@ export class LcuService {
       queueName: queueInfo.name,
       allyTeam: detectPremadeGroups(rawAllies),
       enemyTeam: [],
+      benchChampionIds,
       updatedAt: Date.now()
     }
   }
@@ -612,6 +633,7 @@ export class LcuService {
         queueName: '无法读取对局会话',
         allyTeam: [],
         enemyTeam: [],
+        benchChampionIds: [],
         updatedAt: Date.now()
       }
     }
@@ -682,6 +704,7 @@ export class LcuService {
       queueName: queueInfo.name,
       allyTeam: detectPremadeGroups(allyTeamRaw),
       enemyTeam: detectPremadeGroups(enemyTeamRaw),
+      benchChampionIds: [],
       updatedAt: Date.now()
     }
   }

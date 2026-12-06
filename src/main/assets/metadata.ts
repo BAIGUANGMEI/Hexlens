@@ -232,7 +232,14 @@ export class MetadataManager {
 
   public async refresh(force = false): Promise<StaticMetadataBundle> {
     const twelveHours = 12 * 60 * 60 * 1000
-    if (!force && this.bundle.fetchedAt > 0 && Date.now() - this.bundle.fetchedAt < twelveHours) {
+    const sampleChamp = Object.values(this.bundle.champions)[0]
+    const missingTags = !sampleChamp?.tags || !sampleChamp?.info
+    if (
+      !force &&
+      !missingTags &&
+      this.bundle.fetchedAt > 0 &&
+      Date.now() - this.bundle.fetchedAt < twelveHours
+    ) {
       return this.bundle
     }
 
@@ -246,7 +253,15 @@ export class MetadataManager {
         fetchJson<{
           data: Record<
             string,
-            { key: string; id: string; name: string; title: string; image?: { full?: string } }
+            {
+              key: string
+              id: string
+              name: string
+              title: string
+              tags?: string[]
+              info?: { attack?: number; defense?: number; magic?: number }
+              image?: { full?: string }
+            }
           >
         }>(`${DDRAGON_BASE}/cdn/${latestVersion}/data/zh_CN/champion.json`),
         fetchJson<{
@@ -277,7 +292,13 @@ export class MetadataManager {
           key: champ.id,
           name: champ.title || champ.name,
           title: champ.name,
-          iconUrl: `${DDRAGON_BASE}/cdn/${latestVersion}/img/champion/${champ.image?.full ?? `${champ.id}.png`}`
+          iconUrl: `${DDRAGON_BASE}/cdn/${latestVersion}/img/champion/${champ.image?.full ?? `${champ.id}.png`}`,
+          tags: champ.tags ?? [],
+          info: {
+            attack: Number(champ.info?.attack ?? 5),
+            defense: Number(champ.info?.defense ?? 5),
+            magic: Number(champ.info?.magic ?? 5)
+          }
         }
       }
 
