@@ -844,7 +844,7 @@ app.whenReady().then(async () => {
 
 app.on('will-quit', () => {
   globalShortcut.unregisterAll()
-  liveOverlayController?.stop()
+  liveOverlayController?.dispose()
   overlayManager?.destroy()
   trayManager?.destroy()
 })

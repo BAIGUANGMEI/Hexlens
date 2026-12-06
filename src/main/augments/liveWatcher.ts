@@ -14,6 +14,7 @@ import { matchChunksToCardBadges, PersistentOcrWatcher } from './screenOcr'
 export class LiveAugmentOverlayController extends EventEmitter {
   private ocrWatcher = new PersistentOcrWatcher()
   private champPollTimer: NodeJS.Timeout | null = null
+  private liveDetectHeartbeat: NodeJS.Timeout | null = null
   private activeGuide: ChampionAugmentGuide | null = null
   private activeMode: AugmentAdvisorMode = 'hex-aram'
   private emptyStreak = 0
@@ -40,6 +41,32 @@ export class LiveAugmentOverlayController extends EventEmitter {
       this.detectedCount = 0
       this.emitStatus()
     })
+
+    // Safety heartbeat: detect active game via Riot Live Client Data API (127.0.0.1:2999)
+    // even if LCU misses a phase transition or HexLens is launched mid-game
+    this.liveDetectHeartbeat = setInterval(() => {
+      if (!this.enabled || this.ocrWatcher.isRunning()) return
+      void this.probeLiveClientAndStart()
+    }, 4500)
+  }
+
+  private async probeLiveClientAndStart(): Promise<void> {
+    const detected = await detectActiveChampion(
+      this.connector,
+      this.metadataManager.getBundle(),
+      this.getTrackedPuuid()
+    )
+    if (detected.source === 'live-client' && detected.championId) {
+      await this.start(detected.championId, detected.mode)
+    }
+  }
+
+  public dispose(): void {
+    if (this.liveDetectHeartbeat) {
+      clearInterval(this.liveDetectHeartbeat)
+      this.liveDetectHeartbeat = null
+    }
+    this.stop()
   }
 
   public setEnabled(enabled: boolean): void {

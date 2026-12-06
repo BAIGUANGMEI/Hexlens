@@ -1,5 +1,5 @@
 import { EventEmitter } from 'events'
-import { spawn, type ChildProcessWithoutNullStreams } from 'child_process'
+import { spawn, type ChildProcess } from 'child_process'
 import fs from 'fs'
 import os from 'os'
 import path from 'path'
@@ -20,6 +20,10 @@ interface WorkerFrameEvent {
 }
 
 const WATCHER_POWERSHELL_SCRIPT = `
+param(
+  [int]$ParentPid = 0,
+  [string]$ForceFile = ''
+)
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
@@ -69,9 +73,9 @@ $screenH = [Math]::Max(600, [HexDpiNative]::GetSystemMetrics(1))
 
 # Wide central band covering 3-card and 4-card (城邦) Hextech Augment layouts
 $cropX = [int]($screenW * 0.04)
-$cropY = [int]($screenH * 0.16)
+$cropY = [int]($screenH * 0.14)
 $cropW = [int]($screenW * 0.92)
-$cropH = [int]($screenH * 0.62)
+$cropH = [int]($screenH * 0.68)
 $gapThreshold = [double]([Math]::Max(24, $screenW * 0.024))
 
 $bmp = New-Object System.Drawing.Bitmap($cropW, $cropH, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
@@ -79,7 +83,7 @@ $gfx = [System.Drawing.Graphics]::FromImage($bmp)
 $sizeObj = New-Object System.Drawing.Size($cropW, $cropH)
 
 function Get-Fingerprint($bitmap) {
-  $sb = New-Object System.Text.StringBuilder(160)
+  $sb = New-Object System.Text.StringBuilder(192)
   for ($gy = 1; $gy -le 6; $gy++) {
     $py = [int]($cropH * $gy / 7.0)
     for ($gx = 1; $gx -le 10; $gx++) {
@@ -161,17 +165,22 @@ function Run-OcrFrame($bitmap) {
 Write-Output '{"ready":true}'
 $lastFp = ''
 $ticksSinceOcr = 0
-$stdin = [Console]::In
-$pendingRead = $stdin.ReadLineAsync()
+$ticksParentCheck = 0
 
 try {
   while ($true) {
+    $ticksParentCheck++
+    if ($ParentPid -gt 0 -and $ticksParentCheck -ge 15) {
+      $ticksParentCheck = 0
+      if ($null -eq (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue)) {
+        break
+      }
+    }
+
     $forceScan = $false
-    if ($pendingRead.IsCompleted) {
-      $cmd = $pendingRead.Result
-      if ($null -eq $cmd -or $cmd -eq 'EXIT') { break }
-      if ($cmd -eq 'SCAN') { $forceScan = $true }
-      $pendingRead = $stdin.ReadLineAsync()
+    if ($ForceFile -and (Test-Path -LiteralPath $ForceFile)) {
+      $forceScan = $true
+      Remove-Item -LiteralPath $ForceFile -Force -ErrorAction SilentlyContinue
     }
 
     try {
@@ -179,8 +188,8 @@ try {
       $fp = Get-Fingerprint $bmp
       $ticksSinceOcr++
 
-      # Trigger OCR immediately on any visual change, or force scan, or periodic safety check every ~2.4s
-      if ($forceScan -or ($fp -ne $lastFp) -or ($ticksSinceOcr -ge 12)) {
+      # Trigger OCR immediately on any visual change, force scan, or periodic check every ~2s
+      if ($forceScan -or ($fp -ne $lastFp) -or ($ticksSinceOcr -ge 10)) {
         $lastFp = $fp
         $ticksSinceOcr = 0
         Run-OcrFrame $bmp
@@ -197,9 +206,10 @@ try {
 }
 `
 
-function normalizeChinese(text: string): string {
+function normalizeLabel(text: string): string {
   return text
-    .replace(/[\s·•\-_—:：,，.。!！?？()（）【】[\]「」"'`~～0-9a-zA-Z]/g, '')
+    .replace(/[\s·•\-_—:：,，.。!！?？()（）【】[\]「」"'`~～]/g, '')
+    .toLowerCase()
     .trim()
 }
 
@@ -231,7 +241,7 @@ export function matchChunksToCardBadges(
   if (chunks.length === 0 || ratings.length === 0) return []
 
   const preparedRatings = ratings
-    .map((r) => ({ rating: r, cleanName: normalizeChinese(r.name) }))
+    .map((r) => ({ rating: r, cleanName: normalizeLabel(r.name) }))
     .filter((x) => x.cleanName.length >= 2)
 
   interface Candidate {
@@ -243,8 +253,8 @@ export function matchChunksToCardBadges(
   const candidates: Candidate[] = []
 
   for (const chunk of chunks) {
-    const cleanChunk = normalizeChinese(chunk.text)
-    if (cleanChunk.length < 2 || cleanChunk.length > 14) continue
+    const cleanChunk = normalizeLabel(chunk.text)
+    if (cleanChunk.length < 2 || cleanChunk.length > 16) continue
 
     let best: { rating: ChampionAugmentRating; score: number } | null = null
 
@@ -256,7 +266,7 @@ export function matchChunksToCardBadges(
         score = 1.0
       } else if (
         cleanChunk.includes(target) &&
-        target.length >= 3 &&
+        target.length >= 2 &&
         cleanChunk.length <= target.length + 3
       ) {
         score = 0.92
@@ -270,7 +280,7 @@ export function matchChunksToCardBadges(
         score = diceSimilarity(cleanChunk, target)
       }
 
-      if (score >= 0.72 && (!best || score > best.score)) {
+      if (score >= 0.7 && (!best || score > best.score)) {
         best = { rating: entry.rating, score }
       }
     }
@@ -286,10 +296,10 @@ export function matchChunksToCardBadges(
 
   if (candidates.length < 2) return []
 
-  // Find the dominant horizontal row of cards (titles sit within ±0.14 vertical band)
+  // Find dominant horizontal row of cards (titles sit within ±0.16 vertical band)
   let bestRow: Candidate[] = []
   for (const anchor of candidates) {
-    const row = candidates.filter((c) => Math.abs(c.chunk.yRatio - anchor.chunk.yRatio) <= 0.14)
+    const row = candidates.filter((c) => Math.abs(c.chunk.yRatio - anchor.chunk.yRatio) <= 0.16)
     if (row.length > bestRow.length) {
       bestRow = row
     }
@@ -297,7 +307,7 @@ export function matchChunksToCardBadges(
 
   if (bestRow.length < 2) return []
 
-  // Deduplicate by augmentId and horizontal proximity (keep highest confidence per card)
+  // Deduplicate by augmentId and horizontal proximity
   bestRow.sort((a, b) => b.confidence - a.confidence)
   const deduped: Candidate[] = []
   const seenIds = new Set<number>()
@@ -314,10 +324,8 @@ export function matchChunksToCardBadges(
 
   if (deduped.length < 2) return []
 
-  // Sort left-to-right (supports 2, 3, 4+ cards seamlessly)
   deduped.sort((a, b) => a.chunk.xCenterRatio - b.chunk.xCenterRatio)
 
-  // Determine best tier among currently visible cards
   const bestTier = Math.min(...deduped.map((d) => d.rating.tierNum))
   const bestTierCandidates = deduped.filter((d) => d.rating.tierNum === bestTier)
   let bestPlacement = Infinity
@@ -355,85 +363,107 @@ export function matchChunksToCardBadges(
 
 let cachedWatchScriptPath: string | null = null
 
+function getOcrDir(): string {
+  const dir = path.join(os.tmpdir(), 'HexLens-OCR')
+  fs.mkdirSync(dir, { recursive: true })
+  return dir
+}
+
 function ensureWatchScript(): string {
   if (cachedWatchScriptPath && fs.existsSync(cachedWatchScriptPath)) {
     return cachedWatchScriptPath
   }
-  const dir = path.join(os.tmpdir(), 'HexLens-OCR')
-  fs.mkdirSync(dir, { recursive: true })
-  const scriptFile = path.join(dir, 'watch-ocr-v3.ps1')
+  const scriptFile = path.join(getOcrDir(), 'watch-ocr-v4.ps1')
   fs.writeFileSync(scriptFile, WATCHER_POWERSHELL_SCRIPT, 'utf-8')
   cachedWatchScriptPath = scriptFile
   return scriptFile
 }
 
 export class PersistentOcrWatcher extends EventEmitter {
-  private proc: ChildProcessWithoutNullStreams | null = null
+  private proc: ChildProcess | null = null
+  private forceFile: string
   private running = false
 
+  constructor() {
+    super()
+    this.forceFile = path.join(getOcrDir(), `force-scan-${process.pid}.flag`)
+  }
+
   public isRunning(): boolean {
-    return this.running && this.proc !== null
+    return this.running && this.proc !== null && !this.proc.killed
   }
 
   public start(): void {
     if (process.platform !== 'win32') return
-    if (this.proc) return
+    if (this.proc && !this.proc.killed) return
 
     const scriptFile = ensureWatchScript()
     this.running = true
 
     const child = spawn(
       'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptFile],
+      [
+        '-NoProfile',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-File',
+        scriptFile,
+        '-ParentPid',
+        String(process.pid),
+        '-ForceFile',
+        this.forceFile
+      ],
       {
-        stdio: ['pipe', 'pipe', 'pipe'],
+        stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true
       }
     )
 
     this.proc = child
 
-    const rl = readline.createInterface({ input: child.stdout })
-    rl.on('line', (line) => {
-      const trimmed = line.trim()
-      if (!trimmed.startsWith('{')) return
-      try {
-        const parsed = JSON.parse(trimmed) as Partial<WorkerFrameEvent> & {
-          ready?: boolean
-          error?: string
+    if (child.stdout) {
+      const rl = readline.createInterface({ input: child.stdout })
+      rl.on('line', (line) => {
+        const trimmed = line.trim()
+        if (!trimmed.startsWith('{')) return
+        try {
+          const parsed = JSON.parse(trimmed) as Partial<WorkerFrameEvent> & {
+            ready?: boolean
+            error?: string
+          }
+          if (parsed.ready) {
+            this.emit('ready')
+          } else if (parsed.error) {
+            this.emit('error', new Error(parsed.error))
+          } else if (Array.isArray(parsed.chunks)) {
+            this.emit('frame', {
+              ms: Number(parsed.ms ?? 0),
+              chunks: parsed.chunks
+            } as WorkerFrameEvent)
+          }
+        } catch {
+          // ignore non-json output
         }
-        if (parsed.ready) {
-          this.emit('ready')
-        } else if (parsed.error) {
-          this.emit('error', new Error(parsed.error))
-        } else if (Array.isArray(parsed.chunks)) {
-          this.emit('frame', {
-            ms: Number(parsed.ms ?? 0),
-            chunks: parsed.chunks
-          } as WorkerFrameEvent)
-        }
-      } catch {
-        // ignore non-json line
-      }
-    })
+      })
 
-    child.on('exit', () => {
-      rl.close()
-      if (this.proc === child) {
-        this.proc = null
-        this.running = false
-        this.emit('stopped')
-      }
-    })
+      child.on('exit', () => {
+        rl.close()
+        if (this.proc === child) {
+          this.proc = null
+          this.running = false
+          this.emit('stopped')
+        }
+      })
+    }
   }
 
   public forceScan(): void {
-    if (!this.proc || this.proc.killed) {
+    if (!this.isRunning()) {
       this.start()
       return
     }
     try {
-      this.proc.stdin.write('SCAN\n')
+      fs.writeFileSync(this.forceFile, String(Date.now()), 'utf-8')
     } catch {
       // ignore
     }
@@ -441,22 +471,18 @@ export class PersistentOcrWatcher extends EventEmitter {
 
   public stop(): void {
     this.running = false
+    try {
+      if (fs.existsSync(this.forceFile)) fs.unlinkSync(this.forceFile)
+    } catch {
+      // ignore
+    }
     if (!this.proc) return
     const target = this.proc
     this.proc = null
     try {
-      target.stdin.write('EXIT\n')
+      target.kill()
     } catch {
       // ignore
     }
-    setTimeout(() => {
-      if (!target.killed) {
-        try {
-          target.kill()
-        } catch {
-          // ignore
-        }
-      }
-    }, 300)
   }
 }
