@@ -35,8 +35,10 @@ export class LiveAugmentOverlayController extends EventEmitter {
   private ocrInFlight = false
   private queuedFrame: StreamFrameEvent | null = null
   private zeroChunkStreak = 0
+  private fastMissStreak = 0
   private loggedFirstFrame = false
 
+  private lastSkippedModeKey = ''
   private emptyStreak = 0
   private lastScanMs = 0
   private detectedCount = 0
@@ -68,6 +70,18 @@ export class LiveAugmentOverlayController extends EventEmitter {
       this.handleStreamFrame(frame)
     })
 
+    this.streamCapturer.on('cards-gone', () => {
+      this.queuedFrame = null
+      this.emptyStreak = 0
+      this.fastMissStreak = 0
+      if (this.lastBadgesSignature !== '' || this.detectedCount > 0) {
+        this.lastBadgesSignature = ''
+        this.detectedCount = 0
+        this.overlay.hide('cards_gone')
+        this.emitStatus()
+      }
+    })
+
     // Safety heartbeat: detect active game via Riot Live Client Data API (127.0.0.1:2999)
     // even if LCU misses a phase transition or HexLens is launched mid-game
     this.liveDetectHeartbeat = setInterval(() => {
@@ -83,6 +97,17 @@ export class LiveAugmentOverlayController extends EventEmitter {
       this.getTrackedPuuid()
     )
     if (detected.source === 'live-client' && detected.championId) {
+      if (!detected.isAugmentMode) {
+        const key = `${detected.rawGameMode}:${detected.queueId}`
+        if (this.lastSkippedModeKey !== key) {
+          this.lastSkippedModeKey = key
+          appendOverlayDebugLog(
+            `SKIP_NON_AUGMENT_MODE mode=${detected.rawGameMode || 'unknown'} queue=${detected.queueId}`
+          )
+        }
+        return
+      }
+      this.lastSkippedModeKey = ''
       await this.start(detected.championId, detected.mode)
     }
   }
@@ -102,7 +127,7 @@ export class LiveAugmentOverlayController extends EventEmitter {
     } else {
       const phase = this.connector.getStatus().gameflowPhase
       if (phase === 'InProgress' || phase === 'GameStart' || phase === 'Reconnect') {
-        void this.start()
+        void this.startIfAugmentMode()
       }
     }
     this.emitStatus()
@@ -126,10 +151,41 @@ export class LiveAugmentOverlayController extends EventEmitter {
   public onGameflowPhaseChange(phase: string): void {
     if (!this.enabled) return
     if (phase === 'InProgress' || phase === 'GameStart' || phase === 'Reconnect') {
-      void this.start()
+      void this.startIfAugmentMode()
     } else {
+      this.lastSkippedModeKey = ''
       this.stop()
     }
+  }
+
+  /**
+   * Auto-start path triggered by gameflow phase transitions:
+   * Only spawns GPU capture stream & RapidOCR for Hextech ARAM (KIWI/2400) or Arena (CHERRY/1700),
+   * keeping background CPU/RAM at zero during Ranked, Normal, and regular ARAM matches.
+   */
+  private async startIfAugmentMode(): Promise<void> {
+    const detected = await detectActiveChampion(
+      this.connector,
+      this.metadataManager.getBundle(),
+      this.getTrackedPuuid()
+    )
+    if (detected.source === 'none') {
+      // Loading screen may not have exposed mode yet; 4.5s liveDetectHeartbeat will pick it up once loaded
+      return
+    }
+    if (!detected.isAugmentMode) {
+      const key = `${detected.rawGameMode}:${detected.queueId}`
+      if (this.lastSkippedModeKey !== key) {
+        this.lastSkippedModeKey = key
+        appendOverlayDebugLog(
+          `SKIP_NON_AUGMENT_MODE mode=${detected.rawGameMode || 'unknown'} queue=${detected.queueId}`
+        )
+      }
+      this.stop()
+      return
+    }
+    this.lastSkippedModeKey = ''
+    await this.start(detected.championId, detected.mode)
   }
 
   public async start(
@@ -143,8 +199,10 @@ export class LiveAugmentOverlayController extends EventEmitter {
       await this.resolveAndLoadActiveChampion()
     }
 
-    // Warm up resident RapidOCR PP-OCRv4 C++ ONNX process in parallel
+    // Warm up resident RapidOCR PP-OCRv4 C++ ONNX process & hidden overlay window in parallel
+    // so the very first card popup renders with zero cold-start delay
     void this.rapidOcr.start()
+    this.overlay.prewarm()
 
     if (!this.winStateWorker.isRunning()) {
       this.winStateWorker.start()
@@ -195,6 +253,7 @@ export class LiveAugmentOverlayController extends EventEmitter {
     this.loggedFirstFrame = false
     this.emptyStreak = 0
     this.zeroChunkStreak = 0
+    this.fastMissStreak = 0
     this.detectedCount = 0
     this.lastBadgesSignature = ''
     this.emitStatus()
@@ -279,18 +338,18 @@ export class LiveAugmentOverlayController extends EventEmitter {
         frame.base64,
         frame.width,
         frame.height,
-        RAPID_CARD_BAND
+        frame.bandRel ?? RAPID_CARD_BAND
       )
 
       if (!this.loggedFirstFrame) {
         this.loggedFirstFrame = true
         appendOverlayDebugLog(
-          `FIRST_RAPIDOCR src=${frame.sourceKind} size=${frame.width}x${frame.height} captureMs=${frame.captureMs} ocrMs=${ms} chunks=${chunks.length}`
+          `FIRST_RAPIDOCR src=${frame.sourceKind} band=${frame.bandMode} size=${frame.width}x${frame.height} captureMs=${frame.captureMs} ocrMs=${ms} chunks=${chunks.length}`
         )
       }
 
       if (this.gameActive) {
-        this.applyOcrChunks(ms + frame.captureMs, ms, frame.sourceKind, chunks)
+        this.applyOcrChunks(ms + frame.captureMs, ms, frame.sourceKind, frame.bandMode, chunks)
       }
     } catch (err) {
       appendOverlayDebugLog(
@@ -310,6 +369,7 @@ export class LiveAugmentOverlayController extends EventEmitter {
     totalMs: number,
     ocrMs: number,
     sourceKind: string,
+    bandMode: 'fast' | 'wide',
     chunks: OcrChunk[]
   ): void {
     this.lastScanMs = totalMs
@@ -329,6 +389,7 @@ export class LiveAugmentOverlayController extends EventEmitter {
 
     if (badges.length >= 2) {
       this.emptyStreak = 0
+      this.fastMissStreak = 0
       this.detectedCount = badges.length
 
       const rectSig = this.currentGameRect
@@ -362,11 +423,20 @@ export class LiveAugmentOverlayController extends EventEmitter {
       return
     }
 
-    // Wait 4 consecutive empty frames (~700ms) before hiding so reroll flip animations never flicker
+    // If fast title strip missed while dark card panels were detected, immediately trigger 1 wide-band
+    // scan so Stage-2 Description Fusion can recover unusual layouts or clipped titles
+    if (bandMode === 'fast') {
+      this.fastMissStreak += 1
+      if (this.fastMissStreak === 2) {
+        this.streamCapturer.forceFrame(true)
+      }
+    }
+
+    // Wait 4 consecutive empty frames before hiding so reroll flip animations never flicker
     this.emptyStreak += 1
     if (this.emptyStreak >= 4 && this.lastBadgesSignature !== '') {
       appendOverlayDebugLog(
-        `OCR_EMPTY_STREAK src=${sourceKind} ocrMs=${ocrMs} chunks=${chunks.length} matched=${badges.length} sample="${chunks
+        `OCR_EMPTY_STREAK src=${sourceKind} band=${bandMode} ocrMs=${ocrMs} chunks=${chunks.length} matched=${badges.length} sample="${chunks
           .slice(0, 6)
           .map((c) => c.text)
           .join('|')}"`

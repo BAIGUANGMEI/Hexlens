@@ -2,7 +2,7 @@ import { BrowserWindow, desktopCapturer, ipcMain, screen } from 'electron'
 import { EventEmitter } from 'events'
 import path from 'path'
 import { appendOverlayDebugLog, type GameScreenRect } from './screenOcr'
-import { RAPID_CARD_BAND, type BandRectNorm } from './rapidOcrEngine'
+import { FAST_TITLE_BAND, RAPID_CARD_BAND, type BandRectNorm } from './rapidOcrEngine'
 
 export type StreamSourceKind = 'wgc-window' | 'dxgi-screen'
 
@@ -10,7 +10,8 @@ export interface StreamCaptureConfig {
   sourceId: string
   sourceKind: StreamSourceKind
   subRectNorm: { x: number; y: number; w: number; h: number }
-  bandRel: BandRectNorm
+  fastBand: BandRectNorm
+  wideBand: BandRectNorm
   intervalMs: number
 }
 
@@ -18,6 +19,8 @@ export interface StreamFrameEvent {
   base64: string
   width: number
   height: number
+  bandRel: BandRectNorm
+  bandMode: 'fast' | 'wide'
   fp: string
   maxCh: number
   captureMs: number
@@ -54,17 +57,20 @@ export class PersistentStreamCapturer extends EventEmitter {
       (
         _event,
         info: {
-          kind: 'started' | 'error' | 'ended' | 'blank'
+          kind: 'started' | 'error' | 'ended' | 'blank' | 'cards-gone'
           sourceKind?: StreamSourceKind
           detail?: string
         }
       ) => {
+        if (info.kind === 'cards-gone') {
+          this.emit('cards-gone')
+          return
+        }
         appendOverlayDebugLog(
           `STREAM_${info.kind.toUpperCase()} src=${info.sourceKind ?? this.activeSourceKind ?? 'none'} ${info.detail ?? ''}`.trim()
         )
         if (info.kind === 'error' || info.kind === 'ended' || info.kind === 'blank') {
           this.activeSourceId = null
-          // Automatically flip between WGC window and DXGI screen on stream error/blank
           this.preferWindow = !this.preferWindow
           if (!this.paused && this.lastGameRect) {
             void this.ensureStream(this.lastGameRect, true)
@@ -142,8 +148,9 @@ export class PersistentStreamCapturer extends EventEmitter {
         sourceId: lol.id,
         sourceKind: 'wgc-window',
         subRectNorm: { x: 0, y: 0, w: 1, h: 1 },
-        bandRel: RAPID_CARD_BAND,
-        intervalMs: 160
+        fastBand: FAST_TITLE_BAND,
+        wideBand: RAPID_CARD_BAND,
+        intervalMs: 40
       }
     }
 
@@ -172,8 +179,9 @@ export class PersistentStreamCapturer extends EventEmitter {
         sourceId: matched.id,
         sourceKind: 'dxgi-screen',
         subRectNorm: { x: normX, y: normY, w: normW, h: normH },
-        bandRel: RAPID_CARD_BAND,
-        intervalMs: 160
+        fastBand: FAST_TITLE_BAND,
+        wideBand: RAPID_CARD_BAND,
+        intervalMs: 40
       }
     }
 
@@ -223,9 +231,9 @@ export class PersistentStreamCapturer extends EventEmitter {
     }
   }
 
-  public forceFrame(): void {
+  public forceFrame(wide = true): void {
     if (this.win && !this.win.isDestroyed() && !this.paused) {
-      this.win.webContents.send('event:capture-force')
+      this.win.webContents.send('event:capture-force', wide)
     }
   }
 

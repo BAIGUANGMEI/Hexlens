@@ -382,13 +382,24 @@ export class HiddenMmrEngine {
     }
   }
 
-  public recomputeAllCategories(trackedPuuid: string | null = null): MmrSystemSummary {
+  public recomputeAllCategories(
+    trackedPuuid: string | null = null,
+    returnCategory: QueueFilter = 'all'
+  ): MmrSystemSummary {
     const categories: QueueFilter[] = ['hex-aram', 'arena', 'aram', 'ranked', 'all']
-    let allSummary: MmrSystemSummary | null = null
-    for (const cat of categories) {
-      const res = this.recomputeCategory(cat, trackedPuuid)
-      if (cat === 'all') allSummary = res
+    let targetSummary: MmrSystemSummary | null = null
+    this.db.beginBatch()
+    try {
+      for (const cat of categories) {
+        const res = this.recomputeCategory(cat, trackedPuuid)
+        if (cat === returnCategory) targetSummary = res
+      }
+      if (!targetSummary) {
+        targetSummary = this.recomputeCategory(returnCategory, trackedPuuid)
+      }
+    } finally {
+      this.db.endBatch(true)
     }
-    return allSummary!
+    return targetSummary
   }
 }

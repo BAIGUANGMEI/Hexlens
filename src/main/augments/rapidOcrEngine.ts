@@ -1,6 +1,7 @@
 import { app } from 'electron'
 import { spawn, type ChildProcess } from 'child_process'
 import fs from 'fs'
+import os from 'os'
 import path from 'path'
 import readline from 'readline'
 import { appendOverlayDebugLog, type OcrChunk } from './screenOcr'
@@ -12,7 +13,16 @@ export interface BandRectNorm {
   h: number
 }
 
-// Focused horizontal card band covering card titles + upper descriptions for 3 & 4 (城邦) cards
+// Fast primary strip: covers strictly the card title row (both ARAM Mayhem & Arena, 3 & 4 cards)
+// Cuts out multi-line descriptions so RapidOCR runs ~3-4x faster (~50-65ms)
+export const FAST_TITLE_BAND: BandRectNorm = {
+  x: 0.04,
+  y: 0.36,
+  w: 0.92,
+  h: 0.17
+}
+
+// Wide fallback strip: includes card descriptions for Stage-2 Description Fusion when needed
 export const RAPID_CARD_BAND: BandRectNorm = {
   x: 0.04,
   y: 0.28,
@@ -109,6 +119,7 @@ export class RapidOcrEngine {
         finish(false)
       }, 15000)
 
+      const threads = Math.min(6, Math.max(4, Math.floor(os.cpus().length / 2)))
       const child = spawn(
         exe,
         [
@@ -120,8 +131,9 @@ export class RapidOcrEngine {
           '--doAngle=0',
           '--mostAngle=0',
           '--ensureAscii=1',
-          '--numThread=4',
-          '--maxSideLen=1024',
+          `--numThread=${threads}`,
+          '--padding=30',
+          '--maxSideLen=768',
           '--boxScoreThresh=0.45',
           '--boxThresh=0.3'
         ],

@@ -1,40 +1,34 @@
 import React, { useEffect, useState } from 'react'
-import { Crown } from 'lucide-react'
 import type { AugmentTierGrade, OverlayHudPayload } from '@shared/types'
 
-const TIER_VISUALS: Record<
+const TIER_STYLES: Record<
   AugmentTierGrade,
-  { pill: string; gradeBox: string; text: string; glow: string }
+  { border: string; grade: string; bg: string }
 > = {
   S: {
-    pill: 'bg-white/95 border-amber-400',
-    gradeBox: 'bg-gradient-to-br from-amber-400 to-orange-500 text-white',
-    text: 'text-amber-700',
-    glow: 'shadow-[0_6px_22px_rgba(245,158,11,0.45)]'
+    bg: 'bg-slate-950/88',
+    border: 'border-amber-400/90',
+    grade: 'text-amber-300'
   },
   A: {
-    pill: 'bg-white/95 border-emerald-400',
-    gradeBox: 'bg-emerald-600 text-white',
-    text: 'text-emerald-700',
-    glow: 'shadow-[0_6px_18px_rgba(5,150,105,0.3)]'
+    bg: 'bg-slate-950/85',
+    border: 'border-emerald-400/80',
+    grade: 'text-emerald-300'
   },
   B: {
-    pill: 'bg-white/95 border-blue-300',
-    gradeBox: 'bg-blue-600 text-white',
-    text: 'text-blue-700',
-    glow: 'shadow-[0_4px_14px_rgba(37,99,235,0.22)]'
+    bg: 'bg-slate-950/82',
+    border: 'border-sky-400/70',
+    grade: 'text-sky-300'
   },
   C: {
-    pill: 'bg-white/92 border-slate-300',
-    gradeBox: 'bg-slate-500 text-white',
-    text: 'text-slate-600',
-    glow: 'shadow-[0_4px_12px_rgba(15,23,42,0.18)]'
+    bg: 'bg-slate-950/80',
+    border: 'border-slate-400/60',
+    grade: 'text-slate-300'
   },
   D: {
-    pill: 'bg-white/92 border-rose-300',
-    gradeBox: 'bg-rose-500 text-white',
-    text: 'text-rose-700',
-    glow: 'shadow-[0_4px_12px_rgba(225,29,72,0.22)]'
+    bg: 'bg-slate-950/80',
+    border: 'border-rose-400/70',
+    grade: 'text-rose-300'
   }
 }
 
@@ -67,7 +61,8 @@ export const OverlayView: React.FC = () => {
   return (
     <div className="fixed inset-0 pointer-events-none select-none overflow-hidden">
       {hud.badges.map((badge) => {
-        const visual = TIER_VISUALS[badge.grade]
+        const isUnrated = badge.gradeLabel === '待定'
+        const style = TIER_STYLES[badge.grade]
         const leftPct = Math.max(6, Math.min(94, badge.xCenterRatio * 100))
 
         return (
@@ -75,40 +70,37 @@ export const OverlayView: React.FC = () => {
             key={`${badge.augmentId}-${Math.round(leftPct)}`}
             style={{
               left: `${leftPct}%`,
-              bottom: '8px',
+              bottom: '6px',
               transform: 'translateX(-50%)'
             }}
-            className="fixed transition-all duration-150 ease-out"
+            className="fixed transition-all duration-120 ease-out"
           >
-            <div className="flex flex-col items-center gap-1">
-              {badge.isBest && (
-                <div className="px-2 py-0.5 rounded-full bg-gradient-to-r from-amber-500 to-orange-500 text-white text-[11px] font-bold tracking-wide shadow-md inline-flex items-center gap-1">
-                  <Crown className="w-3 h-3" />
-                  <span>推荐</span>
-                </div>
+            <div
+              className={`inline-flex items-center gap-1.5 h-7 px-3 rounded-full border shadow-sm ${
+                isUnrated
+                  ? 'bg-slate-950/75 border-slate-500/50'
+                  : badge.isBest
+                    ? 'bg-slate-950/92 border-amber-400 shadow-[0_2px_12px_rgba(245,158,11,0.35)]'
+                    : `${style.bg} ${style.border}`
+              }`}
+            >
+              {isUnrated ? (
+                <span className="text-[11px] font-semibold text-slate-300 tracking-wide">待定</span>
+              ) : (
+                <>
+                  <span className={`text-sm font-black leading-none tracking-tight ${style.grade}`}>
+                    {badge.grade}
+                  </span>
+                  {badge.isBest && (
+                    <>
+                      <span className="w-1 h-1 rounded-full bg-amber-400" />
+                      <span className="text-[11px] font-bold text-amber-300 leading-none">
+                        推荐
+                      </span>
+                    </>
+                  )}
+                </>
               )}
-
-              <div
-                className={`inline-flex items-center gap-1.5 pl-1 pr-2.5 py-1 rounded-xl border-2 backdrop-blur-md ${visual.pill} ${visual.glow}`}
-              >
-                <span
-                  className={`w-7 h-7 rounded-lg text-sm font-black flex items-center justify-center leading-none ${visual.gradeBox}`}
-                >
-                  {badge.grade}
-                </span>
-                <div className="leading-tight">
-                  <div className={`text-xs font-extrabold ${visual.text}`}>{badge.gradeLabel}</div>
-                  {badge.personalGames ? (
-                    <div className="text-[10px] font-semibold text-blue-600 tabular-nums">
-                      个人 {badge.personalWinRate}%
-                    </div>
-                  ) : badge.avgPlacement ? (
-                    <div className="text-[10px] font-medium text-slate-500 tabular-nums">
-                      均#{badge.avgPlacement}
-                    </div>
-                  ) : null}
-                </div>
-              </div>
             </div>
           </div>
         )

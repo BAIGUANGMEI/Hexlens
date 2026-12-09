@@ -229,7 +229,8 @@ const hexlensApi = {
         sourceId: string
         sourceKind: 'wgc-window' | 'dxgi-screen'
         subRectNorm: { x: number; y: number; w: number; h: number }
-        bandRel: { x: number; y: number; w: number; h: number }
+        fastBand: { x: number; y: number; w: number; h: number }
+        wideBand: { x: number; y: number; w: number; h: number }
         intervalMs: number
       }) => void
     ): (() => void) => {
@@ -248,8 +249,9 @@ const hexlensApi = {
       ipcRenderer.on('event:capture-pause', listener)
       return () => ipcRenderer.removeListener('event:capture-pause', listener)
     },
-    onForce: (callback: () => void): (() => void) => {
-      const listener = (): void => callback()
+    onForce: (callback: (wide: boolean) => void): (() => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, wide?: boolean): void =>
+        callback(Boolean(wide))
       ipcRenderer.on('event:capture-force', listener)
       return () => ipcRenderer.removeListener('event:capture-force', listener)
     },
@@ -257,6 +259,8 @@ const hexlensApi = {
       base64: string
       width: number
       height: number
+      bandRel: { x: number; y: number; w: number; h: number }
+      bandMode: 'fast' | 'wide'
       fp: string
       maxCh: number
       captureMs: number
@@ -265,7 +269,7 @@ const hexlensApi = {
       ipcRenderer.send('capture:frame', payload)
     },
     sendStatus: (payload: {
-      kind: 'started' | 'error' | 'ended' | 'blank'
+      kind: 'started' | 'error' | 'ended' | 'blank' | 'cards-gone'
       sourceKind?: 'wgc-window' | 'dxgi-screen'
       detail?: string
     }): void => {

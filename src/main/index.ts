@@ -737,36 +737,23 @@ function registerIpcHandlers(): void {
       search = '',
       minGames = 1
     ): MmrSystemSummary => {
-      const existing = db.getMmrLeaderboard(queueCategory, search, minGames, 150)
-      if (existing.length === 0 && !search) {
+      if (!db.hasMmrSnapshot(queueCategory) && db.getMatchCount(queueCategory) > 0) {
         return mmrEngine.recomputeCategory(queueCategory, lastTrackedPuuid)
       }
-      const allForDist = db.getMmrLeaderboard(queueCategory, '', 1, 5000)
-      const buckets = [
-        { label: '黑铁/青铜', minMmr: 0, maxMmr: 1174 },
-        { label: '白银', minMmr: 1175, maxMmr: 1374 },
-        { label: '黄金', minMmr: 1375, maxMmr: 1574 },
-        { label: '铂金', minMmr: 1575, maxMmr: 1774 },
-        { label: '翡翠', minMmr: 1775, maxMmr: 1974 },
-        { label: '钻石', minMmr: 1975, maxMmr: 2224 },
-        { label: '大师+', minMmr: 2225, maxMmr: 9999 }
-      ]
+      const existing = db.getMmrLeaderboard(queueCategory, search, minGames, 150)
+      const agg = db.getMmrAggregateStats(queueCategory)
       const selfProfile = lastTrackedPuuid
         ? db.getPlayerMmr(lastTrackedPuuid, queueCategory)
         : null
       return {
         queueCategory,
-        totalPlayers: allForDist.length,
-        totalMatchesUsed: db.getAllMatchesForMmr(queueCategory).length,
-        anchoredPlayers: allForDist.filter((p) => p.rankAnchor !== null).length,
+        totalPlayers: agg.totalPlayers,
+        totalMatchesUsed: agg.totalMatchesUsed,
+        anchoredPlayers: agg.anchoredPlayers,
         computeMs: 0,
         selfProfile,
         leaderboard: existing,
-        distribution: buckets.map((b) => ({
-          tierLabel: b.label,
-          minMmr: b.minMmr,
-          count: allForDist.filter((p) => p.mmr >= b.minMmr && p.mmr <= b.maxMmr).length
-        }))
+        distribution: agg.distribution
       }
     }
   )
@@ -774,8 +761,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle(
     'mmr:recompute',
     (_event, queueCategory: QueueFilter = 'all'): MmrSystemSummary => {
-      mmrEngine.recomputeAllCategories(lastTrackedPuuid)
-      return mmrEngine.recomputeCategory(queueCategory, lastTrackedPuuid)
+      return mmrEngine.recomputeAllCategories(lastTrackedPuuid, queueCategory)
     }
   )
 
@@ -809,7 +795,6 @@ app.whenReady().then(async () => {
     if (recentSelf.length > 0) {
       lastTrackedPuuid = recentSelf[0].puuid
     }
-    mmrEngine.recomputeAllCategories(lastTrackedPuuid)
 
     metadataManager = new MetadataManager(userDataDir)
     void metadataManager.refresh(false)
@@ -945,6 +930,17 @@ app.whenReady().then(async () => {
     registerIpcHandlers()
     createWindow()
     connector.start()
+
+    // Defer initial MMR recompute until after the window is visible (only if cache is empty)
+    setTimeout(() => {
+      try {
+        if (!db.hasMmrSnapshot('all') && db.getMatchCount('all') > 0) {
+          mmrEngine.recomputeAllCategories(lastTrackedPuuid)
+        }
+      } catch {
+        // non-fatal
+      }
+    }, 1200)
   } catch (err) {
     console.error('[HexLens] Startup error:', err)
   }

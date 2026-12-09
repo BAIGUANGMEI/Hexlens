@@ -60,6 +60,9 @@ export class LocalDatabase {
   private db: Database | null = null
   private dbPath: string
   private persistTimer: NodeJS.Timeout | null = null
+  private batchDepth = 0
+  private dirtyDuringBatch = false
+  private inTransaction = false
 
   constructor(userDataDir: string) {
     this.dbPath = path.join(userDataDir, 'hexlens.sqlite')
@@ -259,11 +262,60 @@ export class LocalDatabase {
     }
   }
 
+  /**
+   * Pause intermediate full-file disk exports while performing multi-match syncs
+   * or multi-category MMR recalculations, flushing once cleanly when the batch ends.
+   */
+  public beginBatch(): void {
+    this.batchDepth += 1
+  }
+
+  public endBatch(flushImmediately = false): void {
+    if (this.batchDepth > 0) {
+      this.batchDepth -= 1
+    }
+    if (this.batchDepth === 0 && this.dirtyDuringBatch) {
+      this.dirtyDuringBatch = false
+      if (flushImmediately) {
+        this.persistNow()
+      } else {
+        this.schedulePersist()
+      }
+    }
+  }
+
+  private runInTransaction(fn: () => void): void {
+    const db = this.ensureDb()
+    if (this.inTransaction) {
+      fn()
+      return
+    }
+    this.inTransaction = true
+    db.run('BEGIN TRANSACTION')
+    try {
+      fn()
+      db.run('COMMIT')
+    } catch (err) {
+      try {
+        db.run('ROLLBACK')
+      } catch {
+        // ignore
+      }
+      throw err
+    } finally {
+      this.inTransaction = false
+    }
+  }
+
   private schedulePersist(): void {
+    if (this.batchDepth > 0) {
+      this.dirtyDuringBatch = true
+      return
+    }
     if (this.persistTimer) clearTimeout(this.persistTimer)
     this.persistTimer = setTimeout(() => {
       this.persistNow()
-    }, 300)
+    }, 2000)
   }
 
   public persistNow(): void {
@@ -477,40 +529,39 @@ export class LocalDatabase {
     const now = Date.now()
     const enriched = hydrateMatch({ ...match })
 
-    db.run(
-      `INSERT INTO matches (
-        game_id, queue_id, queue_name, queue_category, game_mode,
-        game_creation, game_duration, is_detail_loaded, payload_json, cached_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(game_id) DO UPDATE SET
-        queue_name = excluded.queue_name,
-        queue_category = excluded.queue_category,
-        is_detail_loaded = MAX(matches.is_detail_loaded, excluded.is_detail_loaded),
-        payload_json = CASE
-          WHEN excluded.is_detail_loaded >= matches.is_detail_loaded THEN excluded.payload_json
-          ELSE matches.payload_json
-        END,
-        cached_at = excluded.cached_at`,
-      [
-        enriched.gameId,
-        enriched.queueId,
-        enriched.queueName,
-        enriched.queueCategory,
-        enriched.gameMode,
-        enriched.gameCreation,
-        enriched.gameDuration,
-        enriched.isDetailLoaded ? 1 : 0,
-        JSON.stringify(enriched),
-        now
-      ]
-    )
-
     const participants =
       enriched.participants.length > 0 ? enriched.participants : [enriched.focusParticipant]
 
-    for (const p of participants) {
-      if (!p.puuid) continue
+    this.runInTransaction(() => {
       db.run(
+        `INSERT INTO matches (
+          game_id, queue_id, queue_name, queue_category, game_mode,
+          game_creation, game_duration, is_detail_loaded, payload_json, cached_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(game_id) DO UPDATE SET
+          queue_name = excluded.queue_name,
+          queue_category = excluded.queue_category,
+          is_detail_loaded = MAX(matches.is_detail_loaded, excluded.is_detail_loaded),
+          payload_json = CASE
+            WHEN excluded.is_detail_loaded >= matches.is_detail_loaded THEN excluded.payload_json
+            ELSE matches.payload_json
+          END,
+          cached_at = excluded.cached_at`,
+        [
+          enriched.gameId,
+          enriched.queueId,
+          enriched.queueName,
+          enriched.queueCategory,
+          enriched.gameMode,
+          enriched.gameCreation,
+          enriched.gameDuration,
+          enriched.isDetailLoaded ? 1 : 0,
+          JSON.stringify(enriched),
+          now
+        ]
+      )
+
+      const partStmt = db.prepare(
         `INSERT INTO match_participants (
           game_id, puuid, team_id, game_name, tag_line, champion_id, win,
           kills, deaths, assists, total_damage, gold_earned, cs,
@@ -530,28 +581,35 @@ export class LocalDatabase {
           cs = excluded.cs,
           items_json = excluded.items_json,
           augments_json = excluded.augments_json,
-          queue_category = excluded.queue_category`,
-        [
-          enriched.gameId,
-          p.puuid,
-          p.teamId ?? 100,
-          p.gameName ?? '',
-          p.tagLine ?? '',
-          p.championId,
-          p.win ? 1 : 0,
-          p.kills,
-          p.deaths,
-          p.assists,
-          p.totalDamageDealtToChampions,
-          p.goldEarned,
-          p.cs,
-          JSON.stringify(p.items),
-          JSON.stringify(p.augments),
-          enriched.queueCategory,
-          enriched.gameCreation
-        ]
+          queue_category = excluded.queue_category`
       )
-    }
+      try {
+        for (const p of participants) {
+          if (!p.puuid) continue
+          partStmt.run([
+            enriched.gameId,
+            p.puuid,
+            p.teamId ?? 100,
+            p.gameName ?? '',
+            p.tagLine ?? '',
+            p.championId,
+            p.win ? 1 : 0,
+            p.kills,
+            p.deaths,
+            p.assists,
+            p.totalDamageDealtToChampions,
+            p.goldEarned,
+            p.cs,
+            JSON.stringify(p.items),
+            JSON.stringify(p.augments),
+            enriched.queueCategory,
+            enriched.gameCreation
+          ])
+        }
+      } finally {
+        partStmt.free()
+      }
+    })
 
     this.schedulePersist()
   }
@@ -1168,39 +1226,44 @@ export class LocalDatabase {
   ): void {
     const db = this.ensureDb()
     const now = Date.now()
-    db.run('DELETE FROM player_mmr WHERE queue_category = ?', [queueCategory])
 
-    for (const p of profiles) {
-      db.run(
+    this.runInTransaction(() => {
+      db.run('DELETE FROM player_mmr WHERE queue_category = ?', [queueCategory])
+
+      const playerStmt = db.prepare(
         `INSERT INTO player_mmr (
           puuid, queue_category, game_name, tag_line, mmr, uncertainty,
           equivalent_tier, tier_color, confidence, games, wins, win_rate,
           lobby_avg_mmr, rank_anchor, percentile, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          p.puuid,
-          queueCategory,
-          p.gameName,
-          p.tagLine,
-          p.mmr,
-          p.uncertainty,
-          p.equivalentTier,
-          p.tierColor,
-          p.confidence,
-          p.games,
-          p.wins,
-          p.winRate,
-          p.lobbyAvgMmr,
-          p.rankAnchor,
-          p.percentile,
-          now
-        ]
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
-    }
+      try {
+        for (const p of profiles) {
+          playerStmt.run([
+            p.puuid,
+            queueCategory,
+            p.gameName,
+            p.tagLine,
+            p.mmr,
+            p.uncertainty,
+            p.equivalentTier,
+            p.tierColor,
+            p.confidence,
+            p.games,
+            p.wins,
+            p.winRate,
+            p.lobbyAvgMmr,
+            p.rankAnchor,
+            p.percentile,
+            now
+          ])
+        }
+      } finally {
+        playerStmt.free()
+      }
 
-    if (queueCategory === 'all') {
-      for (const m of matchMmrs) {
-        db.run(
+      if (queueCategory === 'all' && matchMmrs.length > 0) {
+        const matchStmt = db.prepare(
           `INSERT INTO match_mmr (game_id, avg_mmr, blue_avg_mmr, red_avg_mmr, equivalent_tier, updated_at)
            VALUES (?, ?, ?, ?, ?, ?)
            ON CONFLICT(game_id) DO UPDATE SET
@@ -1208,13 +1271,92 @@ export class LocalDatabase {
              blue_avg_mmr = excluded.blue_avg_mmr,
              red_avg_mmr = excluded.red_avg_mmr,
              equivalent_tier = excluded.equivalent_tier,
-             updated_at = excluded.updated_at`,
-          [m.gameId, m.avgMmr, m.blueAvgMmr, m.redAvgMmr, m.equivalentTier, now]
+             updated_at = excluded.updated_at`
         )
+        try {
+          for (const m of matchMmrs) {
+            matchStmt.run([
+              m.gameId,
+              m.avgMmr,
+              m.blueAvgMmr,
+              m.redAvgMmr,
+              m.equivalentTier,
+              now
+            ])
+          }
+        } finally {
+          matchStmt.free()
+        }
       }
-    }
+    })
 
     this.schedulePersist()
+  }
+
+  public hasMmrSnapshot(queueCategory: QueueFilter = 'all'): boolean {
+    const db = this.ensureDb()
+    const stmt = db.prepare('SELECT 1 FROM player_mmr WHERE queue_category = ? LIMIT 1')
+    stmt.bind([queueCategory])
+    const exists = stmt.step()
+    stmt.free()
+    return exists
+  }
+
+  public getMatchCount(queueCategory: QueueFilter = 'all'): number {
+    if (queueCategory === 'all') {
+      return this.scalarCount('SELECT COUNT(*) AS c FROM matches')
+    }
+    const db = this.ensureDb()
+    const stmt = db.prepare('SELECT COUNT(*) AS c FROM matches WHERE queue_category = ?')
+    stmt.bind([queueCategory])
+    let c = 0
+    if (stmt.step()) c = Number(stmt.getAsObject().c ?? 0)
+    stmt.free()
+    return c
+  }
+
+  public getMmrAggregateStats(queueCategory: QueueFilter = 'all'): {
+    totalPlayers: number
+    anchoredPlayers: number
+    totalMatchesUsed: number
+    distribution: Array<{ tierLabel: string; minMmr: number; count: number }>
+  } {
+    const db = this.ensureDb()
+    const stmt = db.prepare(
+      `SELECT
+         COUNT(*) AS total_players,
+         SUM(CASE WHEN rank_anchor IS NOT NULL THEN 1 ELSE 0 END) AS anchored_players,
+         SUM(CASE WHEN mmr <= 1174 THEN 1 ELSE 0 END) AS b0,
+         SUM(CASE WHEN mmr BETWEEN 1175 AND 1374 THEN 1 ELSE 0 END) AS b1,
+         SUM(CASE WHEN mmr BETWEEN 1375 AND 1574 THEN 1 ELSE 0 END) AS b2,
+         SUM(CASE WHEN mmr BETWEEN 1575 AND 1774 THEN 1 ELSE 0 END) AS b3,
+         SUM(CASE WHEN mmr BETWEEN 1775 AND 1974 THEN 1 ELSE 0 END) AS b4,
+         SUM(CASE WHEN mmr BETWEEN 1975 AND 2224 THEN 1 ELSE 0 END) AS b5,
+         SUM(CASE WHEN mmr >= 2225 THEN 1 ELSE 0 END) AS b6
+       FROM player_mmr
+       WHERE queue_category = ?`
+    )
+    stmt.bind([queueCategory])
+    let row: Record<string, unknown> = {}
+    if (stmt.step()) {
+      row = stmt.getAsObject()
+    }
+    stmt.free()
+
+    return {
+      totalPlayers: Number(row.total_players ?? 0),
+      anchoredPlayers: Number(row.anchored_players ?? 0),
+      totalMatchesUsed: this.getMatchCount(queueCategory),
+      distribution: [
+        { tierLabel: '黑铁/青铜', minMmr: 0, count: Number(row.b0 ?? 0) },
+        { tierLabel: '白银', minMmr: 1175, count: Number(row.b1 ?? 0) },
+        { tierLabel: '黄金', minMmr: 1375, count: Number(row.b2 ?? 0) },
+        { tierLabel: '铂金', minMmr: 1575, count: Number(row.b3 ?? 0) },
+        { tierLabel: '翡翠', minMmr: 1775, count: Number(row.b4 ?? 0) },
+        { tierLabel: '钻石', minMmr: 1975, count: Number(row.b5 ?? 0) },
+        { tierLabel: '大师+', minMmr: 2225, count: Number(row.b6 ?? 0) }
+      ]
+    }
   }
 
   public getPlayerMmr(

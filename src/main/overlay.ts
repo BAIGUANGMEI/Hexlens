@@ -54,9 +54,9 @@ export class OverlayWindowManager {
     // Initialize as a compact floating ribbon (never an exact-fullscreen 4K surface)
     this.win = new BrowserWindow({
       x,
-      y: y + Math.round(height * 0.3),
+      y: y + Math.round(height * 0.34),
       width,
-      height: 148,
+      height: 64,
       frame: false,
       transparent: true,
       resizable: false,
@@ -96,6 +96,18 @@ export class OverlayWindowManager {
     return this.win
   }
 
+  /**
+   * Pre-create and pre-load the hidden overlay BrowserWindow when entering an augment match
+   * so the very first card popup renders in <5ms with zero cold-load delay.
+   */
+  public prewarm(): void {
+    try {
+      this.ensureWindow()
+    } catch {
+      // non-fatal
+    }
+  }
+
   public syncBounds(gameRect?: GameScreenRect | null, minTitleYRatio?: number): void {
     if (!this.win || this.win.isDestroyed()) return
 
@@ -118,9 +130,9 @@ export class OverlayWindowManager {
       base = { x, y, width, height }
     }
 
-    // Position the overlay as a slim horizontal ribbon strictly ABOVE the card title row
+    // Position the overlay as a slim 64px horizontal ribbon strictly ABOVE the card title row
     // so it NEVER covers card titles/descriptions/reroll buttons or fights 4K DX11 DWM capture.
-    const stripH = 148
+    const stripH = 64
     if (typeof minTitleYRatio === 'number' && minTitleYRatio > 0.12 && minTitleYRatio < 0.9) {
       this.lastMinYRatio = minTitleYRatio
     }

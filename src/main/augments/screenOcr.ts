@@ -33,12 +33,10 @@ export interface WorkerOcrEvent {
   chunks: OcrChunk[]
 }
 
-const OCR_ENGINE_POWERSHELL_SCRIPT = `
+const WIN_STATE_POWERSHELL_SCRIPT = `
 param(
   [int]$ParentPid = 0,
   [string]$OverlayStateFile = '',
-  [string]$FramePngFile = '',
-  [string]$FrameTriggerFile = '',
   [string]$DebugLogFile = ''
 )
 $ErrorActionPreference = 'Stop'
@@ -53,7 +51,7 @@ function Write-DebugLog([string]$msg) {
 }
 
 if ($DebugLogFile) {
-  try { Set-Content -LiteralPath $DebugLogFile -Value "=== HexLens OCR v8 (WGC/DXGI + WinRT) started $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" -Encoding UTF8 -ErrorAction SilentlyContinue } catch {}
+  try { Set-Content -LiteralPath $DebugLogFile -Value "=== HexLens WinState v9 (RapidOCR + WGC/DXGI) started $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" -Encoding UTF8 -ErrorAction SilentlyContinue } catch {}
 }
 
 Add-Type -TypeDefinition @"
@@ -219,37 +217,6 @@ public class HexWin32V8 {
 "@
 [HexWin32V8]::EnableBestDpiAwareness()
 
-Add-Type -AssemblyName System.Runtime.WindowsRuntime
-$null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
-$null = [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
-$null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]
-$null = [Windows.Globalization.Language, Windows.Globalization, ContentType=WindowsRuntime]
-
-$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
-  $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation\`1'
-})[0]
-
-function AwaitOp($winRtOp, $resultType) {
-  $method = $asTaskGeneric.MakeGenericMethod($resultType)
-  $task = $method.Invoke($null, @($winRtOp))
-  $task.Wait()
-  return $task.Result
-}
-
-$engine = $null
-try {
-  $lang = [Windows.Globalization.Language]::new('zh-Hans-CN')
-  $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang)
-} catch {}
-if ($null -eq $engine) {
-  $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
-}
-if ($null -eq $engine) {
-  Write-DebugLog "NO_OCR_ENGINE"
-  Write-Output '{"error":"NO_OCR_ENGINE"}'
-  exit 1
-}
-
 function Read-OverlayHwnd() {
   if (-not $OverlayStateFile) { return [IntPtr]::Zero }
   try {
@@ -267,179 +234,72 @@ function Read-OverlayHwnd() {
   return [IntPtr]::Zero
 }
 
-function Run-OcrOnPng([string]$pngPath, [int]$seq) {
-  $sw = [System.Diagnostics.Stopwatch]::StartNew()
-  $fs = $null
-  $ras = $null
-  $sbm = $null
-  $res = $null
-  $imgW = 0.0
-  $imgH = 0.0
-
-  try {
-    $fs = [System.IO.File]::Open($pngPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
-    $ras = [System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($fs)
-    $decoder = AwaitOp ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($ras)) ([Windows.Graphics.Imaging.BitmapDecoder])
-    $imgW = [double]$decoder.PixelWidth
-    $imgH = [double]$decoder.PixelHeight
-    $sbm = AwaitOp ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
-    $res = AwaitOp ($engine.RecognizeAsync($sbm)) ([Windows.Media.Ocr.OcrResult])
-  } finally {
-    if ($sbm -ne $null) { try { $sbm.Dispose() } catch {} }
-    if ($ras -ne $null) { try { $ras.Dispose() } catch {} }
-    if ($fs -ne $null) { try { $fs.Dispose() } catch {} }
-  }
-  $sw.Stop()
-
-  $chunks = @()
-  if ($res -ne $null -and $imgW -gt 10 -and $imgH -gt 10) {
-    # Map cropped card band (0.04..0.96 W, 0.14..0.82 H) back into [0..1] game-window ratios
-    $bandX = 0.04
-    $bandY = 0.14
-    $bandW = 0.92
-    $bandH = 0.68
-    $gapThreshold = [double]([Math]::Max(18, $imgW * 0.024))
-
-    foreach ($line in $res.Lines) {
-      $words = @($line.Words)
-      if ($words.Count -eq 0) { continue }
-      $curText = $words[0].Text
-      $curX1 = [double]$words[0].BoundingRect.X
-      $curY1 = [double]$words[0].BoundingRect.Y
-      $curX2 = $curX1 + [double]$words[0].BoundingRect.Width
-      $curY2 = $curY1 + [double]$words[0].BoundingRect.Height
-
-      for ($i = 1; $i -lt $words.Count; $i++) {
-        $w = $words[$i]
-        $wx1 = [double]$w.BoundingRect.X
-        $wy1 = [double]$w.BoundingRect.Y
-        $wx2 = $wx1 + [double]$w.BoundingRect.Width
-        $wy2 = $wy1 + [double]$w.BoundingRect.Height
-        $gap = $wx1 - $curX2
-
-        if ($gap -gt $gapThreshold) {
-          $chunks += [PSCustomObject]@{
-            text = $curText
-            xCenterRatio = [Math]::Round($bandX + ((($curX1 + $curX2) / 2.0) / $imgW) * $bandW, 4)
-            yRatio = [Math]::Round($bandY + ($curY1 / $imgH) * $bandH, 4)
-            wRatio = [Math]::Round((($curX2 - $curX1) / $imgW) * $bandW, 4)
-            hRatio = [Math]::Round((($curY2 - $curY1) / $imgH) * $bandH, 4)
-          }
-          $curText = $w.Text
-          $curX1 = $wx1; $curY1 = $wy1; $curX2 = $wx2; $curY2 = $wy2
-        } else {
-          $curText += $w.Text
-          if ($wx2 -gt $curX2) { $curX2 = $wx2 }
-          if ($wy1 -lt $curY1) { $curY1 = $wy1 }
-          if ($wy2 -gt $curY2) { $curY2 = $wy2 }
-        }
-      }
-
-      $chunks += [PSCustomObject]@{
-        text = $curText
-        xCenterRatio = [Math]::Round($bandX + ((($curX1 + $curX2) / 2.0) / $imgW) * $bandW, 4)
-        yRatio = [Math]::Round($bandY + ($curY1 / $imgH) * $bandH, 4)
-        wRatio = [Math]::Round((($curX2 - $curX1) / $imgW) * $bandW, 4)
-        hRatio = [Math]::Round((($curY2 - $curY1) / $imgH) * $bandH, 4)
-      }
-    }
-  }
-
-  $payload = [PSCustomObject]@{
-    ocr = $true
-    seq = $seq
-    ms = $sw.ElapsedMilliseconds
-    chunks = @($chunks)
-  }
-  Write-Output (ConvertTo-Json -InputObject $payload -Depth 5 -Compress)
-}
-
 Write-Output '{"ready":true}'
 $ticksParentCheck = 0
-$tickCounter = 0
 $lastStateKey = ''
 
 while ($true) {
-  $tickCounter++
   $ticksParentCheck++
-  if ($ParentPid -gt 0 -and $ticksParentCheck -ge 60) {
+  if ($ParentPid -gt 0 -and $ticksParentCheck -ge 30) {
     $ticksParentCheck = 0
     if ($null -eq (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue)) {
       break
     }
   }
 
-  # 1. Every ~100ms (every 2nd 50ms tick): check LoL window state + pin overlay Z-order
-  if (($tickCounter % 2) -eq 1) {
-    try {
-      $lolHwnd = [HexWin32V8]::FindLeagueWindow()
-      $rectArr = $null
-      if ($lolHwnd -ne [IntPtr]::Zero) {
-        $rectArr = [HexWin32V8]::GetClientScreenRect($lolHwnd)
-      }
+  try {
+    $lolHwnd = [HexWin32V8]::FindLeagueWindow()
+    $rectArr = $null
+    if ($lolHwnd -ne [IntPtr]::Zero) {
+      $rectArr = [HexWin32V8]::GetClientScreenRect($lolHwnd)
+    }
 
-      if ($null -eq $rectArr) {
-        if ($lastStateKey -ne 'inactive:no_window') {
-          $lastStateKey = 'inactive:no_window'
-          Write-DebugLog "STATE -> inactive:no_window"
-          Write-Output '{"state":true,"active":false,"inactiveReason":"no_window"}'
+    if ($null -eq $rectArr) {
+      if ($lastStateKey -ne 'inactive:no_window') {
+        $lastStateKey = 'inactive:no_window'
+        Write-DebugLog "STATE -> inactive:no_window"
+        Write-Output '{"state":true,"active":false,"inactiveReason":"no_window"}'
+      }
+    } else {
+      $gx = [int]$rectArr[0]
+      $gy = [int]$rectArr[1]
+      $gw = [int]$rectArr[2]
+      $gh = [int]$rectArr[3]
+      $overlayHwnd = Read-OverlayHwnd
+      $checkResult = [HexWin32V8]::CheckGameAndPinOverlay($lolHwnd, $overlayHwnd, $ParentPid, $gx, $gy, $gw, $gh)
+
+      if ($checkResult.StartsWith('inactive:')) {
+        if ($lastStateKey -ne $checkResult) {
+          $lastStateKey = $checkResult
+          $reason = $checkResult.Substring(9)
+          Write-DebugLog "STATE -> $checkResult"
+          Write-Output (ConvertTo-Json -InputObject ([PSCustomObject]@{
+            state = $true
+            active = $false
+            inactiveReason = $reason
+          }) -Depth 3 -Compress)
         }
       } else {
-        $gx = [int]$rectArr[0]
-        $gy = [int]$rectArr[1]
-        $gw = [int]$rectArr[2]
-        $gh = [int]$rectArr[3]
-        $overlayHwnd = Read-OverlayHwnd
-        $checkResult = [HexWin32V8]::CheckGameAndPinOverlay($lolHwnd, $overlayHwnd, $ParentPid, $gx, $gy, $gw, $gh)
-
-        if ($checkResult.StartsWith('inactive:')) {
-          if ($lastStateKey -ne $checkResult) {
-            $lastStateKey = $checkResult
-            $reason = $checkResult.Substring(9)
-            Write-DebugLog "STATE -> $checkResult"
-            Write-Output (ConvertTo-Json -InputObject ([PSCustomObject]@{
-              state = $true
-              active = $false
-              inactiveReason = $reason
-            }) -Depth 3 -Compress)
-          }
-        } else {
-          if ($checkResult -eq 'ok:pinned') {
-            Write-DebugLog "PINNED overlayHwnd=$overlayHwnd above lolHwnd=$lolHwnd"
-          }
-          $activeKey = "active:$gx,$gy,$gw,$gh"
-          if ($lastStateKey -ne $activeKey) {
-            $lastStateKey = $activeKey
-            Write-DebugLog "STATE -> $activeKey"
-            Write-Output (ConvertTo-Json -InputObject ([PSCustomObject]@{
-              state = $true
-              active = $true
-              gameRect = [PSCustomObject]@{ x = $gx; y = $gy; w = $gw; h = $gh }
-            }) -Depth 4 -Compress)
-          }
+        if ($checkResult -eq 'ok:pinned') {
+          Write-DebugLog "PINNED overlayHwnd=$overlayHwnd above lolHwnd=$lolHwnd"
+        }
+        $activeKey = "active:$gx,$gy,$gw,$gh"
+        if ($lastStateKey -ne $activeKey) {
+          $lastStateKey = $activeKey
+          Write-DebugLog "STATE -> $activeKey"
+          Write-Output (ConvertTo-Json -InputObject ([PSCustomObject]@{
+            state = $true
+            active = $true
+            gameRect = [PSCustomObject]@{ x = $gx; y = $gy; w = $gw; h = $gh }
+          }) -Depth 4 -Compress)
         }
       }
-    } catch {
-      Write-DebugLog "STATE_ERR: $($_.Exception.Message)"
     }
+  } catch {
+    Write-DebugLog "STATE_ERR: $($_.Exception.Message)"
   }
 
-  # 2. Check if Electron submitted a new WGC/DXGI cropped PNG frame for WinRT OCR
-  if ($FrameTriggerFile -and $FramePngFile -and (Test-Path -LiteralPath $FrameTriggerFile)) {
-    try {
-      $seqRaw = (Get-Content -LiteralPath $FrameTriggerFile -Raw -ErrorAction SilentlyContinue)
-      Remove-Item -LiteralPath $FrameTriggerFile -Force -ErrorAction SilentlyContinue
-      $seqNum = 0
-      if ($seqRaw) { [void][int]::TryParse($seqRaw.Trim(), [ref]$seqNum) }
-      if (Test-Path -LiteralPath $FramePngFile) {
-        Run-OcrOnPng $FramePngFile $seqNum
-      }
-    } catch {
-      Write-DebugLog "OCR_ERR: $($_.Exception.Message)"
-    }
-  }
-
-  Start-Sleep -Milliseconds 50
+  Start-Sleep -Milliseconds 100
 }
 `
 
@@ -840,12 +700,31 @@ export function appendOverlayDebugLog(message: string): void {
   }
 }
 
-function ensureOcrEngineScript(): string {
+function ensureWinStateScript(): string {
   if (cachedWatchScriptPath && fs.existsSync(cachedWatchScriptPath)) {
     return cachedWatchScriptPath
   }
-  const scriptFile = path.join(getOcrDir(), 'ocr-engine-v8.ps1')
-  fs.writeFileSync(scriptFile, OCR_ENGINE_POWERSHELL_SCRIPT, 'utf-8')
+  const dir = getOcrDir()
+  // Clean up obsolete legacy OCR PowerShell scripts from previous versions
+  for (const obsolete of [
+    'win-ocr-v2.ps1',
+    'watch-ocr-v3.ps1',
+    'watch-ocr-v4.ps1',
+    'watch-ocr-v5.ps1',
+    'watch-ocr-v6.ps1',
+    'watch-ocr-v7.ps1',
+    'ocr-engine-v8.ps1',
+    'debug-ocr.ps1'
+  ]) {
+    try {
+      const p = path.join(dir, obsolete)
+      if (fs.existsSync(p)) fs.unlinkSync(p)
+    } catch {
+      // ignore
+    }
+  }
+  const scriptFile = path.join(dir, 'win-state-v9.ps1')
+  fs.writeFileSync(scriptFile, WIN_STATE_POWERSHELL_SCRIPT, 'utf-8')
   cachedWatchScriptPath = scriptFile
   return scriptFile
 }
@@ -853,19 +732,12 @@ function ensureOcrEngineScript(): string {
 export class PersistentOcrWorker extends EventEmitter {
   private proc: ChildProcess | null = null
   private overlayStateFile: string
-  private framePngFile: string
-  private frameTriggerFile: string
   private debugLogFile: string
   private running = false
-  private busy = false
-  private seq = 0
 
   constructor(overlayStateFile?: string) {
     super()
-    const dir = getOcrDir()
     this.overlayStateFile = overlayStateFile ?? getOverlayStateFilePath()
-    this.framePngFile = path.join(dir, `frame-${process.pid}.png`)
-    this.frameTriggerFile = path.join(dir, `frame-trigger-${process.pid}.flag`)
     this.debugLogFile = getOverlayDebugLogPath()
   }
 
@@ -873,17 +745,12 @@ export class PersistentOcrWorker extends EventEmitter {
     return this.running && this.proc !== null && !this.proc.killed
   }
 
-  public isBusy(): boolean {
-    return this.busy
-  }
-
   public start(): void {
     if (process.platform !== 'win32') return
     if (this.proc && !this.proc.killed) return
 
-    const scriptFile = ensureOcrEngineScript()
+    const scriptFile = ensureWinStateScript()
     this.running = true
-    this.busy = false
 
     const child = spawn(
       'powershell.exe',
@@ -897,10 +764,6 @@ export class PersistentOcrWorker extends EventEmitter {
         String(process.pid),
         '-OverlayStateFile',
         this.overlayStateFile,
-        '-FramePngFile',
-        this.framePngFile,
-        '-FrameTriggerFile',
-        this.frameTriggerFile,
         '-DebugLogFile',
         this.debugLogFile
       ],
@@ -925,10 +788,6 @@ export class PersistentOcrWorker extends EventEmitter {
             active?: boolean
             gameRect?: GameScreenRect
             inactiveReason?: string
-            ocr?: boolean
-            seq?: number
-            ms?: number
-            chunks?: OcrChunk[]
           }
           if (parsed.ready) {
             this.emit('ready')
@@ -940,13 +799,6 @@ export class PersistentOcrWorker extends EventEmitter {
               gameRect: parsed.gameRect,
               inactiveReason: parsed.inactiveReason
             } as WorkerStateEvent)
-          } else if (parsed.ocr && Array.isArray(parsed.chunks)) {
-            this.busy = false
-            this.emit('ocr', {
-              ms: Number(parsed.ms ?? 0),
-              seq: Number(parsed.seq ?? 0),
-              chunks: parsed.chunks
-            } as WorkerOcrEvent)
           }
         } catch {
           // ignore non-json output
@@ -958,37 +810,14 @@ export class PersistentOcrWorker extends EventEmitter {
         if (this.proc === child) {
           this.proc = null
           this.running = false
-          this.busy = false
           this.emit('stopped')
         }
       })
     }
   }
 
-  public submitPngFrame(pngBuffer: Buffer): boolean {
-    if (!this.isRunning() || this.busy || pngBuffer.length === 0) return false
-    try {
-      this.busy = true
-      this.seq += 1
-      fs.writeFileSync(this.framePngFile, pngBuffer)
-      fs.writeFileSync(this.frameTriggerFile, String(this.seq), 'utf-8')
-      return true
-    } catch {
-      this.busy = false
-      return false
-    }
-  }
-
   public stop(): void {
     this.running = false
-    this.busy = false
-    for (const file of [this.frameTriggerFile, this.framePngFile]) {
-      try {
-        if (fs.existsSync(file)) fs.unlinkSync(file)
-      } catch {
-        // ignore
-      }
-    }
     if (!this.proc) return
     const target = this.proc
     this.proc = null

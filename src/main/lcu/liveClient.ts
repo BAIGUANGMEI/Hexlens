@@ -6,6 +6,9 @@ export interface ActiveChampionInfo {
   championId: number | null
   championName: string
   mode: AugmentAdvisorMode
+  isAugmentMode: boolean
+  rawGameMode: string
+  queueId: number
   source: 'live-client' | 'champ-select' | 'gameflow' | 'none'
 }
 
@@ -98,6 +101,21 @@ function inferModeFromGameMode(gameMode = '', queueId = 0): AugmentAdvisorMode {
   return 'hex-aram'
 }
 
+export function isAugmentEligibleMode(gameMode = '', queueId = 0): boolean {
+  const upper = gameMode.toUpperCase()
+  if (
+    upper === 'KIWI' ||
+    upper.includes('MAYHEM') ||
+    upper === 'CHERRY' ||
+    queueId === 2400 ||
+    queueId === 1700 ||
+    queueId === 1710
+  ) {
+    return true
+  }
+  return false
+}
+
 export async function detectActiveChampion(
   connector: LcuConnector,
   metadata: StaticMetadataBundle,
@@ -126,10 +144,14 @@ export async function detectActiveChampion(
         metadata
       )
       if (champId) {
+        const rawMode = liveData.gameData?.gameMode ?? ''
         return {
           championId: champId,
           championName: metadata.champions[champId]?.name ?? matched.championName ?? `英雄 #${champId}`,
-          mode: inferModeFromGameMode(liveData.gameData?.gameMode),
+          mode: inferModeFromGameMode(rawMode),
+          isAugmentMode: isAugmentEligibleMode(rawMode, 0),
+          rawGameMode: rawMode,
+          queueId: 0,
           source: 'live-client'
         }
       }
@@ -138,7 +160,15 @@ export async function detectActiveChampion(
 
   // 2. Fallback to LCU ChampSelect / Gameflow session
   if (!connector.getStatus().connected) {
-    return { championId: null, championName: '', mode: 'hex-aram', source: 'none' }
+    return {
+      championId: null,
+      championName: '',
+      mode: 'hex-aram',
+      isAugmentMode: false,
+      rawGameMode: '',
+      queueId: 0,
+      source: 'none'
+    }
   }
 
   const phase = connector.getStatus().gameflowPhase
@@ -151,7 +181,10 @@ export async function detectActiveChampion(
           myTeam?: Array<{ cellId: number; championId?: number; championPickIntent?: number }>
         }>('GET', '/lol-champ-select/v1/session'),
         connector
-          .request<{ gameData?: { queue?: { id?: number } } }>('GET', '/lol-gameflow/v1/session')
+          .request<{ gameData?: { queue?: { id?: number; gameMode?: string } } }>(
+            'GET',
+            '/lol-gameflow/v1/session'
+          )
           .catch(() => null)
       ])
       const localSlot = csRes.data?.myTeam?.find(
@@ -159,11 +192,15 @@ export async function detectActiveChampion(
       )
       const champId = localSlot?.championId || localSlot?.championPickIntent || 0
       const queueId = flowRes?.data?.gameData?.queue?.id ?? 0
+      const rawMode = flowRes?.data?.gameData?.queue?.gameMode ?? ''
       if (champId > 0) {
         return {
           championId: champId,
           championName: metadata.champions[champId]?.name ?? `英雄 #${champId}`,
-          mode: inferModeFromGameMode('', queueId),
+          mode: inferModeFromGameMode(rawMode, queueId),
+          isAugmentMode: isAugmentEligibleMode(rawMode, queueId),
+          rawGameMode: rawMode,
+          queueId,
           source: 'champ-select'
         }
       }
@@ -189,11 +226,16 @@ export async function detectActiveChampion(
         (p) => p.puuid === selfPuuid
       )
       const champId = sel?.championId || teamMatch?.championId || 0
+      const queueId = gd.queue?.id ?? 0
+      const rawMode = gd.queue?.gameMode ?? ''
       if (champId > 0) {
         return {
           championId: champId,
           championName: metadata.champions[champId]?.name ?? `英雄 #${champId}`,
-          mode: inferModeFromGameMode(gd.queue?.gameMode, gd.queue?.id ?? 0),
+          mode: inferModeFromGameMode(rawMode, queueId),
+          isAugmentMode: isAugmentEligibleMode(rawMode, queueId),
+          rawGameMode: rawMode,
+          queueId,
           source: 'gameflow'
         }
       }
@@ -202,5 +244,13 @@ export async function detectActiveChampion(
     // ignore
   }
 
-  return { championId: null, championName: '', mode: 'hex-aram', source: 'none' }
+  return {
+    championId: null,
+    championName: '',
+    mode: 'hex-aram',
+    isAugmentMode: false,
+    rawGameMode: '',
+    queueId: 0,
+    source: 'none'
+  }
 }

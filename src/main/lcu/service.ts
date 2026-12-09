@@ -422,30 +422,35 @@ export class LcuService {
     const rawGames = res.data?.games?.games ?? []
     const summaries: MatchSummary[] = []
 
-    for (const rawGame of rawGames) {
-      if (isCustomOrPracticeMatch(rawGame)) continue
-      const gameId = asNumber(rawGame.gameId)
-      if (!gameId) continue
+    this.db.beginBatch()
+    try {
+      for (const rawGame of rawGames) {
+        if (isCustomOrPracticeMatch(rawGame)) continue
+        const gameId = asNumber(rawGame.gameId)
+        if (!gameId) continue
 
-      const cached = this.db.getMatchById(gameId, puuid)
-      if (cached && cached.isDetailLoaded) {
-        summaries.push(cached)
-        continue
-      }
-
-      const normalized = normalizeRawGame(rawGame, puuid)
-      if (!normalized.isDetailLoaded) {
-        try {
-          const detail = await this.getMatchDetail(gameId, puuid)
-          summaries.push(detail)
+        const cached = this.db.getMatchById(gameId, puuid)
+        if (cached && cached.isDetailLoaded) {
+          summaries.push(cached)
           continue
-        } catch {
-          // keep summary fallback
         }
-      }
 
-      this.db.saveMatch(normalized)
-      summaries.push(normalized)
+        const normalized = normalizeRawGame(rawGame, puuid)
+        if (!normalized.isDetailLoaded) {
+          try {
+            const detail = await this.getMatchDetail(gameId, puuid)
+            summaries.push(detail)
+            continue
+          } catch {
+            // keep summary fallback
+          }
+        }
+
+        this.db.saveMatch(normalized)
+        summaries.push(normalized)
+      }
+    } finally {
+      this.db.endBatch()
     }
 
     const nextOffset = safeBeg + rawGames.length
@@ -469,69 +474,74 @@ export class LcuService {
     let totalFetched = 0
     let newSaved = 0
 
-    for (let page = 1; page <= maxPages; page++) {
-      const begIndex = (page - 1) * pageSize
-      onProgress?.({
-        active: true,
-        page,
-        maxPages,
-        totalFetched,
-        newSaved
-      })
+    this.db.beginBatch()
+    try {
+      for (let page = 1; page <= maxPages; page++) {
+        const begIndex = (page - 1) * pageSize
+        onProgress?.({
+          active: true,
+          page,
+          maxPages,
+          totalFetched,
+          newSaved
+        })
 
-      let rawGames: RawGame[] = []
-      try {
-        const res = await this.connector.request<{ games?: { games?: RawGame[] } }>(
-          'GET',
-          `/lol-match-history/v1/products/lol/${encodeURIComponent(puuid)}/matches?begIndex=${begIndex}&endIndex=${begIndex + pageSize - 1}`
-        )
-        if (res.status < 200 || res.status >= 300) break
-        rawGames = res.data?.games?.games ?? []
-      } catch {
-        break
-      }
-
-      if (rawGames.length === 0) break
-
-      for (const rawGame of rawGames) {
-        if (isCustomOrPracticeMatch(rawGame)) continue
-        const gameId = asNumber(rawGame.gameId)
-        if (!gameId) continue
-        totalFetched += 1
-
-        const alreadyHad = this.db.hasMatch(gameId)
-        const cached = alreadyHad ? this.db.getMatchById(gameId, puuid) : null
-        if (cached && cached.isDetailLoaded) {
-          continue
-        }
-
+        let rawGames: RawGame[] = []
         try {
-          const normalized = normalizeRawGame(rawGame, puuid)
-          if (!normalized.isDetailLoaded) {
-            await this.getMatchDetail(gameId, puuid)
-          } else {
-            this.db.saveMatch(normalized)
-          }
-          if (!alreadyHad) newSaved += 1
+          const res = await this.connector.request<{ games?: { games?: RawGame[] } }>(
+            'GET',
+            `/lol-match-history/v1/products/lol/${encodeURIComponent(puuid)}/matches?begIndex=${begIndex}&endIndex=${begIndex + pageSize - 1}`
+          )
+          if (res.status < 200 || res.status >= 300) break
+          rawGames = res.data?.games?.games ?? []
         } catch {
-          const normalized = normalizeRawGame(rawGame, puuid)
-          this.db.saveMatch(normalized)
-          if (!alreadyHad) newSaved += 1
+          break
         }
+
+        if (rawGames.length === 0) break
+
+        for (const rawGame of rawGames) {
+          if (isCustomOrPracticeMatch(rawGame)) continue
+          const gameId = asNumber(rawGame.gameId)
+          if (!gameId) continue
+          totalFetched += 1
+
+          const alreadyHad = this.db.hasMatch(gameId)
+          const cached = alreadyHad ? this.db.getMatchById(gameId, puuid) : null
+          if (cached && cached.isDetailLoaded) {
+            continue
+          }
+
+          try {
+            const normalized = normalizeRawGame(rawGame, puuid)
+            if (!normalized.isDetailLoaded) {
+              await this.getMatchDetail(gameId, puuid)
+            } else {
+              this.db.saveMatch(normalized)
+            }
+            if (!alreadyHad) newSaved += 1
+          } catch {
+            const normalized = normalizeRawGame(rawGame, puuid)
+            this.db.saveMatch(normalized)
+            if (!alreadyHad) newSaved += 1
+          }
+        }
+
+        onProgress?.({
+          active: true,
+          page,
+          maxPages,
+          totalFetched,
+          newSaved
+        })
+
+        if (rawGames.length < pageSize) break
+
+        // Brief delay between pages to avoid LCU rate limits
+        await new Promise((resolve) => setTimeout(resolve, 240))
       }
-
-      onProgress?.({
-        active: true,
-        page,
-        maxPages,
-        totalFetched,
-        newSaved
-      })
-
-      if (rawGames.length < pageSize) break
-
-      // Brief delay between pages to avoid LCU rate limits
-      await new Promise((resolve) => setTimeout(resolve, 240))
+    } finally {
+      this.db.endBatch(true)
     }
 
     onProgress?.({
@@ -566,11 +576,21 @@ export class LcuService {
     const phase = status.gameflowPhase
 
     if (phase === 'ChampSelect') {
-      return this.buildChampSelectSnapshot(phase)
+      this.db.beginBatch()
+      try {
+        return await this.buildChampSelectSnapshot(phase)
+      } finally {
+        this.db.endBatch()
+      }
     }
 
     if (phase === 'InProgress' || phase === 'GameStart' || phase === 'Reconnect') {
-      return this.buildInProgressSnapshot(phase)
+      this.db.beginBatch()
+      try {
+        return await this.buildInProgressSnapshot(phase)
+      } finally {
+        this.db.endBatch()
+      }
     }
 
     return {
