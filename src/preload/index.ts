@@ -6,9 +6,16 @@ import type {
   ChampSnipeResultEvent,
   ChampionAugmentGuide,
   ChampionDrilldown,
+  DbAugmentFullStat,
+  DbMatchPage,
+  DbMatchQueryParams,
+  DbOverviewStats,
+  DbPlayerPage,
+  DbPlayerQueryParams,
   LcuConnectionState,
   LiveSessionSnapshot,
   LocalAnalyticsSnapshot,
+  LocalChampionStat,
   MatchPageResult,
   MatchSummary,
   MmrSystemSummary,
@@ -124,9 +131,10 @@ const hexlensApi = {
     championDrilldown: (
       puuid: string | null,
       championId: number,
-      queueFilter: QueueFilter = 'all'
+      queueFilter: QueueFilter = 'all',
+      scope: 'self' | 'all' = 'self'
     ): Promise<ChampionDrilldown> =>
-      ipcRenderer.invoke('analytics:championDrilldown', puuid, championId, queueFilter),
+      ipcRenderer.invoke('analytics:championDrilldown', puuid, championId, queueFilter, scope),
     syncCurrent: (
       queueFilter: QueueFilter = 'all',
       maxMatches = 200
@@ -144,7 +152,24 @@ const hexlensApi = {
   },
   db: {
     clear: (): Promise<boolean> => ipcRenderer.invoke('db:clear'),
-    openFolder: (): Promise<void> => ipcRenderer.invoke('shell:openDbFolder')
+    openFolder: (): Promise<void> => ipcRenderer.invoke('shell:openDbFolder'),
+    getOverview: (
+      queueFilter: QueueFilter = 'all',
+      scope: 'self' | 'all' = 'all'
+    ): Promise<DbOverviewStats> => ipcRenderer.invoke('db:getOverview', queueFilter, scope),
+    queryMatches: (params: DbMatchQueryParams): Promise<DbMatchPage> =>
+      ipcRenderer.invoke('db:queryMatches', params),
+    queryPlayers: (params: DbPlayerQueryParams): Promise<DbPlayerPage> =>
+      ipcRenderer.invoke('db:queryPlayers', params),
+    getChampionStats: (
+      scope: 'self' | 'all' = 'all',
+      queueFilter: QueueFilter = 'all'
+    ): Promise<LocalChampionStat[]> =>
+      ipcRenderer.invoke('db:getChampionStats', scope, queueFilter),
+    getAugmentStats: (
+      scope: 'self' | 'all' = 'all',
+      queueFilter: QueueFilter = 'all'
+    ): Promise<DbAugmentFullStat[]> => ipcRenderer.invoke('db:getAugmentStats', scope, queueFilter)
   },
   updater: {
     getState: (): Promise<UpdateState> => ipcRenderer.invoke('updater:getState'),

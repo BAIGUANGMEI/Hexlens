@@ -397,6 +397,7 @@ export const App: React.FC = () => {
                 syncing={analyticsSyncing}
                 syncProgress={syncProgress}
                 metadata={metadata}
+                density={settings.density}
               />
             )}
 

@@ -22,9 +22,16 @@ import type {
   ChampSnipeResultEvent,
   ChampionAugmentGuide,
   ChampionDrilldown,
+  DbAugmentFullStat,
+  DbMatchPage,
+  DbMatchQueryParams,
+  DbOverviewStats,
+  DbPlayerPage,
+  DbPlayerQueryParams,
   LcuConnectionState,
   LiveSessionSnapshot,
   LocalAnalyticsSnapshot,
+  LocalChampionStat,
   MatchPageResult,
   MatchSummary,
   MmrSystemSummary,
@@ -554,10 +561,54 @@ function registerIpcHandlers(): void {
       _event,
       puuid: string | null,
       championId: number,
-      queueFilter: QueueFilter = 'all'
+      queueFilter: QueueFilter = 'all',
+      scope: 'self' | 'all' = 'self'
     ): ChampionDrilldown => {
-      const target = puuid ?? lastTrackedPuuid ?? ''
+      const target = scope === 'all' ? null : puuid ?? lastTrackedPuuid
       return db.getChampionDrilldown(target, championId, queueFilter)
+    }
+  )
+
+  ipcMain.handle(
+    'db:getOverview',
+    (_event, queueFilter: QueueFilter = 'all', scope: 'self' | 'all' = 'all'): DbOverviewStats => {
+      return db.getDbOverview(lastTrackedPuuid, queueFilter, scope)
+    }
+  )
+
+  ipcMain.handle('db:queryMatches', (_event, params: DbMatchQueryParams): DbMatchPage => {
+    const search = (params.search ?? '').trim().toLowerCase()
+    const matchingChampIds: number[] = []
+    if (search) {
+      const champs = metadataManager.getBundle().champions
+      for (const c of Object.values(champs)) {
+        if (
+          c.name.toLowerCase().includes(search) ||
+          c.title.toLowerCase().includes(search) ||
+          c.key.toLowerCase().includes(search)
+        ) {
+          matchingChampIds.push(c.id)
+        }
+      }
+    }
+    return db.queryMatches(params, lastTrackedPuuid, matchingChampIds)
+  })
+
+  ipcMain.handle('db:queryPlayers', (_event, params: DbPlayerQueryParams): DbPlayerPage => {
+    return db.queryPlayers(params, lastTrackedPuuid)
+  })
+
+  ipcMain.handle(
+    'db:getChampionStats',
+    (_event, scope: 'self' | 'all' = 'all', queueFilter: QueueFilter = 'all'): LocalChampionStat[] => {
+      return db.getChampionStatsByScope(scope, lastTrackedPuuid, queueFilter)
+    }
+  )
+
+  ipcMain.handle(
+    'db:getAugmentStats',
+    (_event, scope: 'self' | 'all' = 'all', queueFilter: QueueFilter = 'all'): DbAugmentFullStat[] => {
+      return db.getFullAugmentStats(scope, lastTrackedPuuid, queueFilter)
     }
   )
 

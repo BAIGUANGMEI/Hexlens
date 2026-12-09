@@ -508,3 +508,118 @@ export interface MmrSystemSummary {
     count: number
   }>
 }
+
+export interface DbHighlightRecord {
+  value: number
+  gameId: number
+  playerName: string
+  championId: number
+  gameCreation: number
+}
+
+export interface DbOverviewStats {
+  dbPath: string
+  dbSizeBytes: number
+  totalMatches: number
+  totalParticipantRows: number
+  totalUniquePlayers: number
+  totalAnchoredPlayers: number
+  uniqueChampions: number
+  uniqueAugments: number
+  totalAugmentPicks: number
+  earliestMatchAt: number | null
+  latestMatchAt: number | null
+  modeBreakdown: Array<{
+    category: Exclude<QueueFilter, 'all'>
+    label: string
+    games: number
+    wins: number
+    winRate: number
+    avgDuration: number
+  }>
+  highlights: {
+    maxDamage: DbHighlightRecord | null
+    maxKills: DbHighlightRecord | null
+    longestMatch: {
+      duration: number
+      gameId: number
+      queueName: string
+      gameCreation: number
+    } | null
+    highestMmrMatch: {
+      avgMmr: number
+      tier: string
+      gameId: number
+      queueName: string
+      gameCreation: number
+    } | null
+    maxWinStreak: number
+  }
+  partners: PartnerStat[]
+  rivals: PartnerStat[]
+}
+
+export interface DbMatchQueryParams {
+  queueFilter: QueueFilter
+  search?: string
+  resultFilter?: 'all' | 'win' | 'loss'
+  onlySelf?: boolean
+  sortBy?: 'newest' | 'oldest' | 'mmr' | 'duration'
+  page: number
+  pageSize: number
+}
+
+export interface DbMatchPage {
+  items: MatchSummary[]
+  total: number
+  page: number
+  pageSize: number
+}
+
+export interface DbPlayerRow {
+  puuid: string
+  gameName: string
+  tagLine: string
+  profileIconId: number
+  rankedSoloText: string | null
+  mmr: number | null
+  mmrTier: string | null
+  mmrColor: string | null
+  games: number
+  wins: number
+  winRate: number
+  kda: number
+  avgKills: number
+  avgDeaths: number
+  avgAssists: number
+  avgDamage: number
+  topChampions: number[]
+  allyGames: number
+  allyWins: number
+  enemyGames: number
+  enemyWins: number
+  lastPlayedAt: number
+}
+
+export interface DbPlayerQueryParams {
+  queueFilter: QueueFilter
+  search?: string
+  minGames?: number
+  relation?: 'all' | 'ally' | 'enemy'
+  sortBy?: 'games' | 'winRate' | 'mmr' | 'kda' | 'avgDamage' | 'lastPlayed'
+  sortDesc?: boolean
+  page: number
+  pageSize: number
+}
+
+export interface DbPlayerPage {
+  items: DbPlayerRow[]
+  total: number
+  page: number
+  pageSize: number
+}
+
+export interface DbAugmentFullStat extends LocalAugmentStat {
+  avgDamage: number
+  topChampions: number[]
+}

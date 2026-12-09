@@ -5,6 +5,14 @@ import { QUEUE_CATEGORY_LABELS, isCustomOrPracticeMatch } from '@shared/queues'
 import { enrichMatchParticipants } from '@shared/scoring'
 import type {
   ChampionDrilldown,
+  DbAugmentFullStat,
+  DbHighlightRecord,
+  DbMatchPage,
+  DbMatchQueryParams,
+  DbOverviewStats,
+  DbPlayerPage,
+  DbPlayerQueryParams,
+  DbPlayerRow,
   LocalAnalyticsSnapshot,
   LocalAugmentStat,
   LocalChampionStat,
@@ -608,45 +616,51 @@ export class LocalDatabase {
   }
 
   public getChampionDrilldown(
-    puuid: string,
+    puuid: string | null,
     championId: number,
     queueFilter: QueueFilter = 'all'
   ): ChampionDrilldown {
     const db = this.ensureDb()
-    const sql =
-      queueFilter === 'all'
-        ? `SELECT mp.game_id, mp.win, mp.items_json, mp.augments_json, m.payload_json
-           FROM match_participants mp
-           JOIN matches m ON m.game_id = mp.game_id
-           WHERE mp.puuid = ? AND mp.champion_id = ?
-           ORDER BY mp.game_creation DESC`
-        : `SELECT mp.game_id, mp.win, mp.items_json, mp.augments_json, m.payload_json
-           FROM match_participants mp
-           JOIN matches m ON m.game_id = mp.game_id
-           WHERE mp.puuid = ? AND mp.champion_id = ? AND mp.queue_category = ?
-           ORDER BY mp.game_creation DESC`
+    const whereParts: string[] = ['mp.champion_id = ?']
+    const bindParams: Array<string | number> = [championId]
+    if (puuid) {
+      whereParts.push('mp.puuid = ?')
+      bindParams.push(puuid)
+    }
+    if (queueFilter !== 'all') {
+      whereParts.push('mp.queue_category = ?')
+      bindParams.push(queueFilter)
+    }
+
+    const sql = `SELECT mp.game_id, mp.puuid, mp.win, mp.items_json, mp.augments_json, m.payload_json
+                 FROM match_participants mp
+                 JOIN matches m ON m.game_id = mp.game_id
+                 WHERE ${whereParts.join(' AND ')}
+                 ORDER BY mp.game_creation DESC`
 
     const stmt = db.prepare(sql)
-    stmt.bind(
-      queueFilter === 'all' ? [puuid, championId] : [puuid, championId, queueFilter]
-    )
+    stmt.bind(bindParams)
 
     let games = 0
     let wins = 0
     const itemMap = new Map<number, { games: number; wins: number }>()
     const augMap = new Map<number, { games: number; wins: number }>()
     const recentMatches: MatchSummary[] = []
+    const seenRecentGameIds = new Set<number>()
 
     while (stmt.step()) {
       const row = stmt.getAsObject()
       const win = Number(row.win ?? 0) === 1
+      const gameId = Number(row.game_id)
+      const rowPuuid = String(row.puuid ?? '')
       games += 1
       if (win) wins += 1
 
-      if (recentMatches.length < 6) {
+      if (recentMatches.length < 10 && !seenRecentGameIds.has(gameId)) {
+        seenRecentGameIds.add(gameId)
         try {
           const parsed = JSON.parse(String(row.payload_json)) as MatchSummary
-          recentMatches.push(hydrateMatch(parsed, puuid))
+          recentMatches.push(hydrateMatch(parsed, puuid ?? rowPuuid))
         } catch {
           // ignore
         }
@@ -1308,6 +1322,759 @@ export class LocalDatabase {
     }
     stmt.free()
     return items
+  }
+
+  private resolveTargetPuuid(trackedPuuid: string | null): string | null {
+    if (trackedPuuid) return trackedPuuid
+    const db = this.ensureDb()
+    const stmt = db.prepare(`SELECT puuid FROM summoners ORDER BY updated_at DESC LIMIT 1`)
+    let res: string | null = null
+    if (stmt.step()) {
+      res = String(stmt.getAsObject().puuid ?? '') || null
+    }
+    stmt.free()
+    return res
+  }
+
+  public getDbOverview(
+    trackedPuuid: string | null,
+    queueFilter: QueueFilter = 'all',
+    scope: 'self' | 'all' = 'all'
+  ): DbOverviewStats {
+    const db = this.ensureDb()
+    const targetPuuid = this.resolveTargetPuuid(trackedPuuid)
+    let dbSizeBytes = 0
+    try {
+      if (fs.existsSync(this.dbPath)) {
+        dbSizeBytes = fs.statSync(this.dbPath).size
+      }
+    } catch {
+      // ignore
+    }
+
+    const totalMatches = this.scalarCount('SELECT COUNT(*) AS c FROM matches')
+    const totalParticipantRows = this.scalarCount('SELECT COUNT(*) AS c FROM match_participants')
+    const totalUniquePlayers = this.scalarCount(
+      "SELECT COUNT(DISTINCT puuid) AS c FROM match_participants WHERE puuid != ''"
+    )
+    const totalAnchoredPlayers = this.scalarCount(
+      'SELECT COUNT(*) AS c FROM summoners WHERE ranked_solo_json IS NOT NULL OR ranked_flex_json IS NOT NULL'
+    )
+    const uniqueChampions = this.scalarCount(
+      'SELECT COUNT(DISTINCT champion_id) AS c FROM match_participants WHERE champion_id > 0'
+    )
+
+    // Date range
+    let earliestMatchAt: number | null = null
+    let latestMatchAt: number | null = null
+    const rangeStmt = db.prepare(
+      'SELECT MIN(game_creation) AS min_ts, MAX(game_creation) AS max_ts FROM matches'
+    )
+    if (rangeStmt.step()) {
+      const r = rangeStmt.getAsObject()
+      if (r.min_ts) earliestMatchAt = Number(r.min_ts)
+      if (r.max_ts) latestMatchAt = Number(r.max_ts)
+    }
+    rangeStmt.free()
+
+    // Augment coverage across entire DB
+    const augSet = new Set<number>()
+    let totalAugmentPicks = 0
+    const augCountStmt = db.prepare(
+      "SELECT augments_json FROM match_participants WHERE augments_json != '[]'"
+    )
+    while (augCountStmt.step()) {
+      const r = augCountStmt.getAsObject()
+      try {
+        const arr = JSON.parse(String(r.augments_json ?? '[]')) as number[]
+        for (const id of arr) {
+          if (id > 0) {
+            augSet.add(id)
+            totalAugmentPicks += 1
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+    augCountStmt.free()
+
+    // Mode breakdown across entire DB (or self)
+    const modeBreakdown: DbOverviewStats['modeBreakdown'] = []
+    if (scope === 'self' && targetPuuid) {
+      const mStmt = db.prepare(
+        `SELECT mp.queue_category, COUNT(*) AS games, SUM(mp.win) AS wins, AVG(m.game_duration) AS avg_dur
+         FROM match_participants mp
+         JOIN matches m ON m.game_id = mp.game_id
+         WHERE mp.puuid = ?
+         GROUP BY mp.queue_category
+         ORDER BY games DESC`
+      )
+      mStmt.bind([targetPuuid])
+      while (mStmt.step()) {
+        const r = mStmt.getAsObject()
+        const cat = String(r.queue_category) as Exclude<QueueFilter, 'all'>
+        const games = Number(r.games ?? 0)
+        const wins = Number(r.wins ?? 0)
+        modeBreakdown.push({
+          category: cat,
+          label: QUEUE_CATEGORY_LABELS[cat] ?? cat,
+          games,
+          wins,
+          winRate: games > 0 ? Number(((wins / games) * 100).toFixed(1)) : 0,
+          avgDuration: Math.round(Number(r.avg_dur ?? 0))
+        })
+      }
+      mStmt.free()
+    } else {
+      const mStmt = db.prepare(
+        `SELECT queue_category, COUNT(*) AS games, AVG(game_duration) AS avg_dur
+         FROM matches
+         GROUP BY queue_category
+         ORDER BY games DESC`
+      )
+      while (mStmt.step()) {
+        const r = mStmt.getAsObject()
+        const cat = String(r.queue_category) as Exclude<QueueFilter, 'all'>
+        const games = Number(r.games ?? 0)
+        modeBreakdown.push({
+          category: cat,
+          label: QUEUE_CATEGORY_LABELS[cat] ?? cat,
+          games,
+          wins: 0,
+          winRate: 0,
+          avgDuration: Math.round(Number(r.avg_dur ?? 0))
+        })
+      }
+      mStmt.free()
+    }
+
+    // Highlights (filtered by scope + queueFilter)
+    const mpWhere: string[] = []
+    const mpBind: Array<string | number> = []
+    if (scope === 'self' && targetPuuid) {
+      mpWhere.push('puuid = ?')
+      mpBind.push(targetPuuid)
+    }
+    if (queueFilter !== 'all') {
+      mpWhere.push('queue_category = ?')
+      mpBind.push(queueFilter)
+    }
+    const mpClause = mpWhere.length > 0 ? `WHERE ${mpWhere.join(' AND ')}` : ''
+
+    const queryHighlight = (col: 'total_damage' | 'kills'): DbHighlightRecord | null => {
+      const s = db.prepare(
+        `SELECT ${col} AS val, game_id, game_name, tag_line, champion_id, game_creation
+         FROM match_participants
+         ${mpClause}
+         ORDER BY ${col} DESC
+         LIMIT 1`
+      )
+      if (mpBind.length > 0) s.bind(mpBind)
+      let rec: DbHighlightRecord | null = null
+      if (s.step()) {
+        const r = s.getAsObject()
+        const gn = String(r.game_name ?? '')
+        const tl = String(r.tag_line ?? '')
+        rec = {
+          value: Number(r.val ?? 0),
+          gameId: Number(r.game_id ?? 0),
+          playerName: tl ? `${gn}#${tl}` : gn || '未知玩家',
+          championId: Number(r.champion_id ?? 0),
+          gameCreation: Number(r.game_creation ?? 0)
+        }
+      }
+      s.free()
+      return rec
+    }
+
+    const maxDamage = queryHighlight('total_damage')
+    const maxKills = queryHighlight('kills')
+
+    const mWhere = queueFilter !== 'all' ? 'WHERE m.queue_category = ?' : ''
+    const mBind = queueFilter !== 'all' ? [queueFilter] : []
+
+    let longestMatch: DbOverviewStats['highlights']['longestMatch'] = null
+    const longStmt = db.prepare(
+      `SELECT m.game_id, m.game_duration, m.queue_name, m.game_creation
+       FROM matches m
+       ${mWhere}
+       ORDER BY m.game_duration DESC
+       LIMIT 1`
+    )
+    if (mBind.length > 0) longStmt.bind(mBind)
+    if (longStmt.step()) {
+      const r = longStmt.getAsObject()
+      longestMatch = {
+        duration: Number(r.game_duration ?? 0),
+        gameId: Number(r.game_id ?? 0),
+        queueName: String(r.queue_name ?? ''),
+        gameCreation: Number(r.game_creation ?? 0)
+      }
+    }
+    longStmt.free()
+
+    let highestMmrMatch: DbOverviewStats['highlights']['highestMmrMatch'] = null
+    const mmrStmt = db.prepare(
+      `SELECT mm.game_id, mm.avg_mmr, mm.equivalent_tier, m.queue_name, m.game_creation
+       FROM match_mmr mm
+       JOIN matches m ON m.game_id = mm.game_id
+       ${mWhere}
+       ORDER BY mm.avg_mmr DESC
+       LIMIT 1`
+    )
+    if (mBind.length > 0) mmrStmt.bind(mBind)
+    if (mmrStmt.step()) {
+      const r = mmrStmt.getAsObject()
+      highestMmrMatch = {
+        avgMmr: Number(r.avg_mmr ?? 0),
+        tier: String(r.equivalent_tier ?? ''),
+        gameId: Number(r.game_id ?? 0),
+        queueName: String(r.queue_name ?? ''),
+        gameCreation: Number(r.game_creation ?? 0)
+      }
+    }
+    mmrStmt.free()
+
+    // Max win streak for tracked player
+    let maxWinStreak = 0
+    if (targetPuuid) {
+      const streakSql =
+        queueFilter === 'all'
+          ? `SELECT win FROM match_participants WHERE puuid = ? ORDER BY game_creation ASC`
+          : `SELECT win FROM match_participants WHERE puuid = ? AND queue_category = ? ORDER BY game_creation ASC`
+      const sStmt = db.prepare(streakSql)
+      sStmt.bind(queueFilter === 'all' ? [targetPuuid] : [targetPuuid, queueFilter])
+      let cur = 0
+      while (sStmt.step()) {
+        if (Number(sStmt.getAsObject().win ?? 0) === 1) {
+          cur += 1
+          if (cur > maxWinStreak) maxWinStreak = cur
+        } else {
+          cur = 0
+        }
+      }
+      sStmt.free()
+    }
+
+    // All Partners (same team >= 2) & Rivals (opposite team >= 2) for tracked player
+    const queryRelation = (sameTeam: boolean): PartnerStat[] => {
+      if (!targetPuuid) return []
+      const teamCond = sameTeam ? 'mp1.team_id = mp2.team_id' : 'mp1.team_id != mp2.team_id'
+      const catCond = queueFilter === 'all' ? '' : 'AND mp1.queue_category = ?'
+      const stmt = db.prepare(
+        `SELECT mp2.puuid, MAX(mp2.game_name) AS game_name, MAX(mp2.tag_line) AS tag_line,
+                COUNT(*) AS games, SUM(mp1.win) AS wins, MAX(mp1.game_creation) AS last_played
+         FROM match_participants mp1
+         JOIN match_participants mp2
+           ON mp1.game_id = mp2.game_id
+          AND ${teamCond}
+          AND mp2.puuid != mp1.puuid
+         WHERE mp1.puuid = ? ${catCond} AND mp2.game_name != ''
+         GROUP BY mp2.puuid
+         HAVING COUNT(*) >= 2
+         ORDER BY games DESC, wins DESC
+         LIMIT 60`
+      )
+      stmt.bind(queueFilter === 'all' ? [targetPuuid] : [targetPuuid, queueFilter])
+      const list: PartnerStat[] = []
+      while (stmt.step()) {
+        const r = stmt.getAsObject()
+        const games = Number(r.games ?? 0)
+        const wins = Number(r.wins ?? 0)
+        list.push({
+          puuid: String(r.puuid),
+          gameName: String(r.game_name),
+          tagLine: String(r.tag_line ?? ''),
+          games,
+          wins,
+          losses: games - wins,
+          winRate: games > 0 ? Number(((wins / games) * 100).toFixed(1)) : 0,
+          lastPlayedAt: Number(r.last_played ?? 0)
+        })
+      }
+      stmt.free()
+      return list
+    }
+
+    return {
+      dbPath: this.dbPath,
+      dbSizeBytes,
+      totalMatches,
+      totalParticipantRows,
+      totalUniquePlayers,
+      totalAnchoredPlayers,
+      uniqueChampions,
+      uniqueAugments: augSet.size,
+      totalAugmentPicks,
+      earliestMatchAt,
+      latestMatchAt,
+      modeBreakdown,
+      highlights: {
+        maxDamage,
+        maxKills,
+        longestMatch,
+        highestMmrMatch,
+        maxWinStreak
+      },
+      partners: queryRelation(true),
+      rivals: queryRelation(false)
+    }
+  }
+
+  public queryMatches(
+    params: DbMatchQueryParams,
+    trackedPuuid: string | null,
+    matchingChampionIds: number[] = []
+  ): DbMatchPage {
+    const db = this.ensureDb()
+    const targetPuuid = this.resolveTargetPuuid(trackedPuuid)
+    const pageSize = Math.max(5, Math.min(50, params.pageSize || 20))
+    const page = Math.max(1, params.page || 1)
+    const offset = (page - 1) * pageSize
+    const search = (params.search ?? '').trim().toLowerCase()
+
+    const where: string[] = []
+    const bind: Array<string | number> = []
+
+    if (params.queueFilter && params.queueFilter !== 'all') {
+      where.push('m.queue_category = ?')
+      bind.push(params.queueFilter)
+    }
+
+    if (params.onlySelf && targetPuuid) {
+      where.push(
+        'EXISTS (SELECT 1 FROM match_participants mp_s WHERE mp_s.game_id = m.game_id AND mp_s.puuid = ?)'
+      )
+      bind.push(targetPuuid)
+    }
+
+    if ((params.resultFilter === 'win' || params.resultFilter === 'loss') && targetPuuid) {
+      where.push(
+        'EXISTS (SELECT 1 FROM match_participants mp_w WHERE mp_w.game_id = m.game_id AND mp_w.puuid = ? AND mp_w.win = ?)'
+      )
+      bind.push(targetPuuid, params.resultFilter === 'win' ? 1 : 0)
+    }
+
+    if (search) {
+      const subConds: string[] = [
+        'CAST(m.game_id AS TEXT) LIKE ?',
+        'lower(m.queue_name) LIKE ?',
+        `EXISTS (
+           SELECT 1 FROM match_participants mp_q
+           WHERE mp_q.game_id = m.game_id
+             AND (lower(mp_q.game_name) LIKE ? OR lower(mp_q.game_name || '#' || mp_q.tag_line) LIKE ?)
+         )`
+      ]
+      const like = `%${search}%`
+      bind.push(like, like, like, like)
+
+      if (matchingChampionIds.length > 0) {
+        const ph = matchingChampionIds.map(() => '?').join(',')
+        subConds.push(
+          `EXISTS (
+             SELECT 1 FROM match_participants mp_c
+             WHERE mp_c.game_id = m.game_id AND mp_c.champion_id IN (${ph})
+           )`
+        )
+        bind.push(...matchingChampionIds)
+      }
+      where.push(`(${subConds.join(' OR ')})`)
+    }
+
+    const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''
+
+    const countStmt = db.prepare(`SELECT COUNT(*) AS c FROM matches m ${whereSql}`)
+    if (bind.length > 0) countStmt.bind(bind)
+    let total = 0
+    if (countStmt.step()) {
+      total = Number(countStmt.getAsObject().c ?? 0)
+    }
+    countStmt.free()
+
+    const orderBy =
+      params.sortBy === 'oldest'
+        ? 'm.game_creation ASC'
+        : params.sortBy === 'duration'
+          ? 'm.game_duration DESC, m.game_creation DESC'
+          : params.sortBy === 'mmr'
+            ? 'COALESCE(mm.avg_mmr, 0) DESC, m.game_creation DESC'
+            : 'm.game_creation DESC'
+
+    const stmt = db.prepare(
+      `SELECT m.game_id, m.payload_json, mm.avg_mmr, mm.equivalent_tier
+       FROM matches m
+       LEFT JOIN match_mmr mm ON mm.game_id = m.game_id
+       ${whereSql}
+       ORDER BY ${orderBy}
+       LIMIT ? OFFSET ?`
+    )
+    stmt.bind([...bind, pageSize, offset])
+
+    const items: MatchSummary[] = []
+    while (stmt.step()) {
+      const r = stmt.getAsObject()
+      try {
+        const parsed = hydrateMatch(
+          JSON.parse(String(r.payload_json)) as MatchSummary,
+          targetPuuid ?? undefined
+        )
+        if (r.avg_mmr !== null && r.avg_mmr !== undefined) {
+          parsed.avgMmr = Number(r.avg_mmr)
+          parsed.avgMmrTier = String(r.equivalent_tier ?? '')
+        }
+        items.push(parsed)
+      } catch {
+        // skip corrupt row
+      }
+    }
+    stmt.free()
+
+    return { items, total, page, pageSize }
+  }
+
+  public queryPlayers(
+    params: DbPlayerQueryParams,
+    trackedPuuid: string | null
+  ): DbPlayerPage {
+    const db = this.ensureDb()
+    const targetPuuid = this.resolveTargetPuuid(trackedPuuid)
+    const pageSize = Math.max(10, Math.min(100, params.pageSize || 30))
+    const page = Math.max(1, params.page || 1)
+    const minGames = Math.max(1, params.minGames || 1)
+    const search = (params.search ?? '').trim().toLowerCase()
+    const queueFilter = params.queueFilter ?? 'all'
+
+    // Aggregate per-player stats directly from match_participants
+    const catSql = queueFilter === 'all' ? '' : 'AND mp.queue_category = ?'
+    const stmt = db.prepare(
+      `SELECT mp.puuid,
+              MAX(mp.game_name) AS game_name,
+              MAX(mp.tag_line) AS tag_line,
+              COUNT(*) AS games,
+              SUM(mp.win) AS wins,
+              SUM(mp.kills) AS sum_kills,
+              SUM(mp.deaths) AS sum_deaths,
+              SUM(mp.assists) AS sum_assists,
+              AVG(mp.kills) AS avg_kills,
+              AVG(mp.deaths) AS avg_deaths,
+              AVG(mp.assists) AS avg_assists,
+              AVG(mp.total_damage) AS avg_damage,
+              MAX(mp.game_creation) AS last_played,
+              s.profile_icon_id,
+              s.ranked_solo_json,
+              pm.mmr,
+              pm.equivalent_tier,
+              pm.tier_color
+       FROM match_participants mp
+       LEFT JOIN summoners s ON s.puuid = mp.puuid
+       LEFT JOIN player_mmr pm ON pm.puuid = mp.puuid AND pm.queue_category = ?
+       WHERE mp.puuid != '' ${catSql}
+       GROUP BY mp.puuid
+       HAVING COUNT(*) >= ?`
+    )
+    stmt.bind(
+      queueFilter === 'all' ? [queueFilter, minGames] : [queueFilter, queueFilter, minGames]
+    )
+
+    // Precompute ally/enemy co-occurrence with tracked player in one fast query
+    const relMap = new Map<
+      string,
+      { allyGames: number; allyWins: number; enemyGames: number; enemyWins: number }
+    >()
+    if (targetPuuid) {
+      const relSql =
+        queueFilter === 'all'
+          ? `SELECT mp2.puuid,
+                    SUM(CASE WHEN mp1.team_id = mp2.team_id THEN 1 ELSE 0 END) AS ally_g,
+                    SUM(CASE WHEN mp1.team_id = mp2.team_id AND mp1.win = 1 THEN 1 ELSE 0 END) AS ally_w,
+                    SUM(CASE WHEN mp1.team_id != mp2.team_id THEN 1 ELSE 0 END) AS enemy_g,
+                    SUM(CASE WHEN mp1.team_id != mp2.team_id AND mp1.win = 1 THEN 1 ELSE 0 END) AS enemy_w
+             FROM match_participants mp1
+             JOIN match_participants mp2
+               ON mp1.game_id = mp2.game_id AND mp2.puuid != mp1.puuid
+             WHERE mp1.puuid = ?
+             GROUP BY mp2.puuid`
+          : `SELECT mp2.puuid,
+                    SUM(CASE WHEN mp1.team_id = mp2.team_id THEN 1 ELSE 0 END) AS ally_g,
+                    SUM(CASE WHEN mp1.team_id = mp2.team_id AND mp1.win = 1 THEN 1 ELSE 0 END) AS ally_w,
+                    SUM(CASE WHEN mp1.team_id != mp2.team_id THEN 1 ELSE 0 END) AS enemy_g,
+                    SUM(CASE WHEN mp1.team_id != mp2.team_id AND mp1.win = 1 THEN 1 ELSE 0 END) AS enemy_w
+             FROM match_participants mp1
+             JOIN match_participants mp2
+               ON mp1.game_id = mp2.game_id AND mp2.puuid != mp1.puuid
+             WHERE mp1.puuid = ? AND mp1.queue_category = ?
+             GROUP BY mp2.puuid`
+      const rStmt = db.prepare(relSql)
+      rStmt.bind(queueFilter === 'all' ? [targetPuuid] : [targetPuuid, queueFilter])
+      while (rStmt.step()) {
+        const r = rStmt.getAsObject()
+        relMap.set(String(r.puuid), {
+          allyGames: Number(r.ally_g ?? 0),
+          allyWins: Number(r.ally_w ?? 0),
+          enemyGames: Number(r.enemy_g ?? 0),
+          enemyWins: Number(r.enemy_w ?? 0)
+        })
+      }
+      rStmt.free()
+    }
+
+    const rows: DbPlayerRow[] = []
+    while (stmt.step()) {
+      const r = stmt.getAsObject()
+      const puuid = String(r.puuid)
+      const gameName = String(r.game_name ?? '')
+      const tagLine = String(r.tag_line ?? '')
+      const full = tagLine ? `${gameName}#${tagLine}` : gameName
+
+      if (search && !full.toLowerCase().includes(search)) continue
+
+      const rel = relMap.get(puuid) ?? {
+        allyGames: 0,
+        allyWins: 0,
+        enemyGames: 0,
+        enemyWins: 0
+      }
+
+      if (params.relation === 'ally' && rel.allyGames === 0) continue
+      if (params.relation === 'enemy' && rel.enemyGames === 0) continue
+
+      const games = Number(r.games ?? 0)
+      const wins = Number(r.wins ?? 0)
+      const sumKills = Number(r.sum_kills ?? 0)
+      const sumDeaths = Number(r.sum_deaths ?? 0)
+      const sumAssists = Number(r.sum_assists ?? 0)
+
+      let rankedSoloText: string | null = null
+      if (r.ranked_solo_json) {
+        try {
+          const rs = JSON.parse(String(r.ranked_solo_json)) as {
+            tier?: string
+            division?: string
+            leaguePoints?: number
+          }
+          if (rs.tier && rs.tier !== 'NONE' && rs.tier !== 'UNRANKED') {
+            rankedSoloText = `${rs.tier}${rs.division ? ` ${rs.division}` : ''}`
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      rows.push({
+        puuid,
+        gameName: gameName || puuid.slice(0, 8),
+        tagLine,
+        profileIconId: Number(r.profile_icon_id ?? 29),
+        rankedSoloText,
+        mmr: r.mmr !== null && r.mmr !== undefined ? Number(r.mmr) : null,
+        mmrTier: r.equivalent_tier ? String(r.equivalent_tier) : null,
+        mmrColor: r.tier_color ? String(r.tier_color) : null,
+        games,
+        wins,
+        winRate: games > 0 ? Number(((wins / games) * 100).toFixed(1)) : 0,
+        kda: Number(((sumKills + sumAssists) / Math.max(1, sumDeaths)).toFixed(2)),
+        avgKills: Number(Number(r.avg_kills ?? 0).toFixed(1)),
+        avgDeaths: Number(Number(r.avg_deaths ?? 0).toFixed(1)),
+        avgAssists: Number(Number(r.avg_assists ?? 0).toFixed(1)),
+        avgDamage: Math.round(Number(r.avg_damage ?? 0)),
+        topChampions: [],
+        allyGames: rel.allyGames,
+        allyWins: rel.allyWins,
+        enemyGames: rel.enemyGames,
+        enemyWins: rel.enemyWins,
+        lastPlayedAt: Number(r.last_played ?? 0)
+      })
+    }
+    stmt.free()
+
+    const sortBy = params.sortBy ?? 'games'
+    const dir = params.sortDesc === false ? 1 : -1
+    rows.sort((a, b) => {
+      let diff = 0
+      if (sortBy === 'games') diff = a.games - b.games
+      else if (sortBy === 'winRate') diff = a.winRate - b.winRate
+      else if (sortBy === 'mmr') diff = (a.mmr ?? 0) - (b.mmr ?? 0)
+      else if (sortBy === 'kda') diff = a.kda - b.kda
+      else if (sortBy === 'avgDamage') diff = a.avgDamage - b.avgDamage
+      else if (sortBy === 'lastPlayed') diff = a.lastPlayedAt - b.lastPlayedAt
+      if (diff !== 0) return diff * dir
+      return b.games - a.games
+    })
+
+    const total = rows.length
+    const start = (page - 1) * pageSize
+    const pageItems = rows.slice(start, start + pageSize)
+
+    // Hydrate top 3 champions only for visible page rows (fast!)
+    if (pageItems.length > 0) {
+      const puuids = pageItems.map((p) => p.puuid)
+      const ph = puuids.map(() => '?').join(',')
+      const cSql =
+        queueFilter === 'all'
+          ? `SELECT puuid, champion_id, COUNT(*) AS cnt
+             FROM match_participants
+             WHERE puuid IN (${ph}) AND champion_id > 0
+             GROUP BY puuid, champion_id
+             ORDER BY puuid, cnt DESC`
+          : `SELECT puuid, champion_id, COUNT(*) AS cnt
+             FROM match_participants
+             WHERE puuid IN (${ph}) AND queue_category = ? AND champion_id > 0
+             GROUP BY puuid, champion_id
+             ORDER BY puuid, cnt DESC`
+      const cStmt = db.prepare(cSql)
+      cStmt.bind(queueFilter === 'all' ? puuids : [...puuids, queueFilter])
+      const champMap = new Map<string, number[]>()
+      while (cStmt.step()) {
+        const r = cStmt.getAsObject()
+        const id = String(r.puuid)
+        const arr = champMap.get(id) ?? []
+        if (arr.length < 3) {
+          arr.push(Number(r.champion_id))
+          champMap.set(id, arr)
+        }
+      }
+      cStmt.free()
+      for (const item of pageItems) {
+        item.topChampions = champMap.get(item.puuid) ?? []
+      }
+    }
+
+    return { items: pageItems, total, page, pageSize }
+  }
+
+  public getChampionStatsByScope(
+    scope: 'self' | 'all',
+    trackedPuuid: string | null,
+    queueFilter: QueueFilter = 'all'
+  ): LocalChampionStat[] {
+    const db = this.ensureDb()
+    const targetPuuid = scope === 'self' ? this.resolveTargetPuuid(trackedPuuid) : null
+    if (scope === 'self' && !targetPuuid) return []
+
+    const where: string[] = ['champion_id > 0']
+    const bind: Array<string | number> = []
+    if (targetPuuid) {
+      where.push('puuid = ?')
+      bind.push(targetPuuid)
+    }
+    if (queueFilter !== 'all') {
+      where.push('queue_category = ?')
+      bind.push(queueFilter)
+    }
+
+    const stmt = db.prepare(
+      `SELECT champion_id, COUNT(*) AS games, SUM(win) AS wins,
+              AVG(kills) AS avg_kills, AVG(deaths) AS avg_deaths, AVG(assists) AS avg_assists,
+              SUM(kills) AS sum_kills, SUM(deaths) AS sum_deaths, SUM(assists) AS sum_assists,
+              AVG(total_damage) AS avg_damage, AVG(gold_earned) AS avg_gold, AVG(cs) AS avg_cs
+       FROM match_participants
+       WHERE ${where.join(' AND ')}
+       GROUP BY champion_id
+       ORDER BY games DESC, wins DESC`
+    )
+    if (bind.length > 0) stmt.bind(bind)
+
+    const results: LocalChampionStat[] = []
+    while (stmt.step()) {
+      const row = stmt.getAsObject()
+      const games = Number(row.games ?? 0)
+      const wins = Number(row.wins ?? 0)
+      const sumKills = Number(row.sum_kills ?? 0)
+      const sumDeaths = Number(row.sum_deaths ?? 0)
+      const sumAssists = Number(row.sum_assists ?? 0)
+
+      results.push({
+        championId: Number(row.champion_id),
+        games,
+        wins,
+        losses: games - wins,
+        winRate: games > 0 ? Number(((wins / games) * 100).toFixed(1)) : 0,
+        avgKills: Number(Number(row.avg_kills ?? 0).toFixed(1)),
+        avgDeaths: Number(Number(row.avg_deaths ?? 0).toFixed(1)),
+        avgAssists: Number(Number(row.avg_assists ?? 0).toFixed(1)),
+        kda: Number(((sumKills + sumAssists) / Math.max(1, sumDeaths)).toFixed(2)),
+        avgDamage: Math.round(Number(row.avg_damage ?? 0)),
+        avgGold: Math.round(Number(row.avg_gold ?? 0)),
+        avgCs: Math.round(Number(row.avg_cs ?? 0))
+      })
+    }
+    stmt.free()
+    return results
+  }
+
+  public getFullAugmentStats(
+    scope: 'self' | 'all',
+    trackedPuuid: string | null,
+    queueFilter: QueueFilter = 'all'
+  ): DbAugmentFullStat[] {
+    const db = this.ensureDb()
+    const targetPuuid = scope === 'self' ? this.resolveTargetPuuid(trackedPuuid) : null
+    if (scope === 'self' && !targetPuuid) return []
+
+    const where: string[] = ["augments_json != '[]'"]
+    const bind: Array<string | number> = []
+    if (targetPuuid) {
+      where.push('puuid = ?')
+      bind.push(targetPuuid)
+    }
+    if (queueFilter !== 'all') {
+      where.push('queue_category = ?')
+      bind.push(queueFilter)
+    }
+
+    const stmt = db.prepare(
+      `SELECT augments_json, win, total_damage, champion_id
+       FROM match_participants
+       WHERE ${where.join(' AND ')}`
+    )
+    if (bind.length > 0) stmt.bind(bind)
+
+    const map = new Map<
+      number,
+      { games: number; wins: number; totalDamage: number; champCounts: Map<number, number> }
+    >()
+
+    while (stmt.step()) {
+      const r = stmt.getAsObject()
+      const win = Number(r.win ?? 0) === 1
+      const dmg = Number(r.total_damage ?? 0)
+      const champId = Number(r.champion_id ?? 0)
+      try {
+        const list = JSON.parse(String(r.augments_json ?? '[]')) as number[]
+        for (const augId of list) {
+          if (!augId) continue
+          let entry = map.get(augId)
+          if (!entry) {
+            entry = { games: 0, wins: 0, totalDamage: 0, champCounts: new Map() }
+            map.set(augId, entry)
+          }
+          entry.games += 1
+          if (win) entry.wins += 1
+          entry.totalDamage += dmg
+          if (champId > 0) {
+            entry.champCounts.set(champId, (entry.champCounts.get(champId) ?? 0) + 1)
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+    stmt.free()
+
+    return Array.from(map.entries())
+      .map(([augmentId, s]) => ({
+        augmentId,
+        games: s.games,
+        wins: s.wins,
+        winRate: s.games > 0 ? Number(((s.wins / s.games) * 100).toFixed(1)) : 0,
+        avgDamage: s.games > 0 ? Math.round(s.totalDamage / s.games) : 0,
+        topChampions: Array.from(s.champCounts.entries())
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 3)
+          .map(([cid]) => cid)
+      }))
+      .sort((a, b) => b.games - a.games || b.winRate - a.winRate)
   }
 
   private scalarCount(sql: string): number {
